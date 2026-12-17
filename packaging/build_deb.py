@@ -96,8 +96,10 @@ def build_deb() -> Path:
             "./usr/share/applications/",
             "./usr/share/icons/",
             "./usr/share/icons/hicolor/",
-            "./usr/share/icons/hicolor/scalable/",
-            "./usr/share/icons/hicolor/scalable/apps/",
+            "./usr/share/icons/hicolor/256x256/",
+            "./usr/share/icons/hicolor/256x256/apps/",
+            "./usr/share/icons/hicolor/512x512/",
+            "./usr/share/icons/hicolor/512x512/apps/",
         ):
             _add_dir(dtf, d, now, mode=0o755)
 
@@ -110,11 +112,21 @@ def build_deb() -> Path:
         _add_bytes(dtf, f"./opt/{PKG_NAME}/requirements.txt", req_bytes, now, mode=0o644)
 
         svg_bytes = (root_dir / "assets" / "pdf-signer.svg").read_bytes()
+        png512_bytes = (root_dir / "assets" / "curlpdf.png").read_bytes()
+        png256_bytes = (root_dir / "docs" / "logo.png").read_bytes()
         _add_bytes(dtf, f"./opt/{PKG_NAME}/assets/pdf-signer.svg", svg_bytes, now, mode=0o644)
+        _add_bytes(dtf, f"./opt/{PKG_NAME}/assets/curlpdf.png", png512_bytes, now, mode=0o644)
         _add_bytes(
             dtf,
-            f"./usr/share/icons/hicolor/scalable/apps/{PKG_NAME}.svg",
-            svg_bytes,
+            f"./usr/share/icons/hicolor/256x256/apps/{PKG_NAME}.png",
+            png256_bytes,
+            now,
+            mode=0o644,
+        )
+        _add_bytes(
+            dtf,
+            f"./usr/share/icons/hicolor/512x512/apps/{PKG_NAME}.png",
+            png512_bytes,
             now,
             mode=0o644,
         )

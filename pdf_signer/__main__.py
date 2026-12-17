@@ -35,9 +35,9 @@ def main() -> int:
         app.setDesktopFileName("curlpdf")
 
     icon_candidates = (
-        ("assets/pdf-signer.ico", "assets/pdf-signer.svg")
+        ("assets/pdf-signer.ico", "assets/curlpdf.png", "assets/pdf-signer.svg")
         if sys.platform.startswith("win")
-        else ("assets/pdf-signer.svg", "assets/pdf-signer.ico")
+        else ("assets/curlpdf.png", "assets/pdf-signer.svg", "assets/pdf-signer.ico")
     )
     for rel in icon_candidates:
         icon_path = _resource_path(rel)
