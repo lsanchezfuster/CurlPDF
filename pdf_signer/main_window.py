@@ -265,6 +265,14 @@ class MainWindow(QMainWindow):
         self._dark_mode: bool = False
         self._presentation_win: Optional[PresentationWindow] = None
 
+        self._scroll_prefetch_timer = QTimer(self)
+        self._scroll_prefetch_timer.setSingleShot(True)
+        self._scroll_prefetch_timer.timeout.connect(self._prefetch_buffer_pages)
+
+        self._zoom_render_timer = QTimer(self)
+        self._zoom_render_timer.setSingleShot(True)
+        self._zoom_render_timer.timeout.connect(self._render_visible_pages_crisp)
+
         # Active loaded certificate state
         self._cert_info: Optional[CertificateInfo] = None
         self._cert_password: str = ""
@@ -477,7 +485,7 @@ class MainWindow(QMainWindow):
         self._combo_zoom.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._combo_zoom.setFixedWidth(84)
         self._combo_zoom.setToolTip(
-            "Zoom percentage (35%–500%) — select or type any integer"
+            "Zoom percentage (35%–800%) — select or type any integer"
         )
         for zp in (
             "50%",
@@ -490,6 +498,8 @@ class MainWindow(QMainWindow):
             "300%",
             "400%",
             "500%",
+            "600%",
+            "800%",
         ):
             self._combo_zoom.addItem(zp)
         self._combo_zoom.setCurrentText("100%")
@@ -1984,6 +1994,8 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._scroll_prefetch_timer.stop()
+        self._zoom_render_timer.stop()
         self._save_current_settings()
         for tab in self._doc_tabs:
             if tab.doc is not None:
@@ -5739,26 +5751,31 @@ class MainWindow(QMainWindow):
         if self._doc is not None and self._page_index < len(self._doc) - 1:
             self._scroll_to_page(self._page_index + 1)
 
-    def _on_scroll_changed(self) -> None:
+    def _on_scroll_changed(self, defer_render: bool = False) -> None:
         if not self._page_canvases:
             return
         vp_top = self._scroll.verticalScrollBar().value()
         vp_h = max(100, self._scroll.viewport().height())
         vp_bot = vp_top + vp_h
-        buf_top = vp_top - vp_h
-        buf_bot = vp_bot + vp_h
+        evict_top = vp_top - 2.0 * vp_h
+        evict_bot = vp_bot + 2.0 * vp_h
 
         best_idx = self._page_index
         best_overlap = -1
         for idx, c in enumerate(self._page_canvases):
             c_top = c.y()
             c_bot = c_top + c.height()
-            if c_bot >= buf_top and c_top <= buf_bot:
+            if c_bot < evict_top or c_top > evict_bot:
+                c.release_pixmap()
+            elif not defer_render and c_bot >= vp_top and c_top <= vp_bot:
                 c.ensure_rendered()
             overlap = min(vp_bot, c_bot) - max(vp_top, c_top)
             if overlap > best_overlap:
                 best_overlap = overlap
                 best_idx = idx
+
+        if not defer_render:
+            self._scroll_prefetch_timer.start(45)
 
         if best_idx != self._page_index:
             self._page_index = best_idx
@@ -5766,10 +5783,37 @@ class MainWindow(QMainWindow):
             self._refresh_active_page_panel()
             self._sync_thumb_selection()
 
+    def _prefetch_buffer_pages(self) -> None:
+        if self._doc is None or not self._page_canvases:
+            return
+        vp_top = self._scroll.verticalScrollBar().value()
+        vp_h = max(100, self._scroll.viewport().height())
+        vp_bot = vp_top + vp_h
+        buf_top = vp_top - vp_h
+        buf_bot = vp_bot + vp_h
+        for c in self._page_canvases:
+            c_top = c.y()
+            c_bot = c_top + c.height()
+            if c_bot >= buf_top and c_top <= buf_bot:
+                c.ensure_rendered()
+
+    def _render_visible_pages_crisp(self) -> None:
+        if self._doc is None or not self._page_canvases:
+            return
+        vp_top = self._scroll.verticalScrollBar().value()
+        vp_h = max(100, self._scroll.viewport().height())
+        vp_bot = vp_top + vp_h
+        for c in self._page_canvases:
+            c_top = c.y()
+            c_bot = c_top + c.height()
+            if c_bot >= vp_top and c_top <= vp_bot:
+                c.ensure_rendered()
+        self._scroll_prefetch_timer.start(45)
+
     def _apply_zoom_to_all(self, new_zoom: float) -> None:
         old_zoom = self._zoom
         min_z = round(0.35 * DEFAULT_BASE_ZOOM, 3)
-        max_z = round(5.0 * DEFAULT_BASE_ZOOM, 3)
+        max_z = round(8.0 * DEFAULT_BASE_ZOOM, 3)
         target_zoom = max(min_z, min(max_z, round(new_zoom, 3)))
         if abs(target_zoom - old_zoom) < 1e-4:
             self._update_controls()
@@ -5819,7 +5863,9 @@ class MainWindow(QMainWindow):
         if self._pages_container is not None:
             self._pages_container.adjustSize()
 
-        def _restore_scroll(gen: int = zoom_gen, a_idx: int = anchor_idx) -> None:
+        def _restore_scroll(
+            gen: int = zoom_gen, a_idx: int = anchor_idx, defer: bool = True
+        ) -> None:
             if gen != getattr(self, "_zoom_gen", 0):
                 return
             if not (0 <= a_idx < len(self._page_canvases)):
@@ -5833,10 +5879,11 @@ class MainWindow(QMainWindow):
             hb = self._scroll.horizontalScrollBar()
             vb.setValue(max(vb.minimum(), min(vb.maximum(), target_vy)))
             hb.setValue(max(hb.minimum(), min(hb.maximum(), target_hx)))
-            self._on_scroll_changed()
+            self._on_scroll_changed(defer_render=defer)
 
-        _restore_scroll()
-        QTimer.singleShot(0, _restore_scroll)
+        _restore_scroll(defer=True)
+        QTimer.singleShot(0, lambda g=zoom_gen, a=anchor_idx: _restore_scroll(g, a, defer=True))
+        self._zoom_render_timer.start(80)
         self._update_controls()
 
     def _on_zoom_combo_committed(self) -> None:
@@ -5844,7 +5891,7 @@ class MainWindow(QMainWindow):
             return
         current_pct = round((self._zoom / DEFAULT_BASE_ZOOM) * 100)
         pct = self._parse_clamped_int(
-            self._combo_zoom.currentText(), current_pct, 35, 500
+            self._combo_zoom.currentText(), current_pct, 35, 800
         )
         if not re.search(r"-?\d+(?:[.,]\d+)?", self._combo_zoom.currentText()):
             self._update_controls()
@@ -5854,7 +5901,20 @@ class MainWindow(QMainWindow):
     def _adjust_zoom(self, delta: float) -> None:
         if not self._page_canvases:
             return
-        self._apply_zoom_to_all(self._zoom + delta * DEFAULT_BASE_ZOOM)
+        step_mag = max(0.15, abs(delta))
+        factor = (1.0 + step_mag) if delta > 0 else (1.0 / (1.0 + step_mag))
+        cur_pct = (self._zoom / DEFAULT_BASE_ZOOM) * 100.0
+        target_pct = cur_pct * factor
+        if target_pct > 100.0:
+            target_pct = round(target_pct / 5.0) * 5.0
+        else:
+            target_pct = round(target_pct)
+        if delta > 0 and target_pct <= round(cur_pct):
+            target_pct = round(cur_pct) + 5
+        elif delta < 0 and target_pct >= round(cur_pct):
+            target_pct = max(35, round(cur_pct) - 5)
+        target_pct = max(35, min(800, int(target_pct)))
+        self._apply_zoom_to_all(DEFAULT_BASE_ZOOM * (target_pct / 100.0))
 
     def _on_fit_width(self) -> None:
         if self._doc is None or not self._page_canvases:

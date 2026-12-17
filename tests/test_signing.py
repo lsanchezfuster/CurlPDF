@@ -396,7 +396,7 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
     assert win._combo_zoom.currentText().strip() == "420%"
     win._combo_zoom.setEditText("999")
     win._on_zoom_combo_committed()
-    assert win._combo_zoom.currentText().strip() == "500%"
+    assert win._combo_zoom.currentText().strip() == "800%"
     win._combo_zoom.setEditText("10")
     win._on_zoom_combo_committed()
     assert win._combo_zoom.currentText().strip() == "35%"
@@ -1925,10 +1925,10 @@ def test_evil_edge_cases(tmp_dir: Path) -> None:
     assert w._combo_zoom.currentText().strip() == "35%"
     w._combo_zoom.setEditText("99999999")
     w._on_zoom_combo_committed()
-    assert w._combo_zoom.currentText().strip() == "500%"
+    assert w._combo_zoom.currentText().strip() == "800%"
     w._combo_zoom.setEditText("abc")
     w._on_zoom_combo_committed()
-    assert w._combo_zoom.currentText().strip() == "500%"
+    assert w._combo_zoom.currentText().strip() == "800%"
     w._combo_text_size.setEditText("14.9")
     assert w._parse_int_combo(w._combo_text_size, 11, 6, 72) == 15
     w._combo_text_size.setEditText("-10")
@@ -3019,35 +3019,41 @@ def test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir: Path, p12_path: Pa
     win.show()
     app.processEvents()
 
-    # 1. Zoom anchoring & hard clamp at 500% limit (no page movement when pushing Ctrl++ past limit)
+    # 1. Proportional zoom steps, 800% max zoom, hard clamp stability & off-screen pixmap eviction
     win._scroll_to_page(1)
     app.processEvents()
     assert win._page_index == 1
-    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 2.0)
+    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 3.0)
     app.processEvents()
+    win._adjust_zoom(+0.10)
+    app.processEvents()
+    pct_after_step = round((win._zoom / DEFAULT_BASE_ZOOM) * 100)
+    assert pct_after_step >= 340, f"Expected proportional step >=340%, got {pct_after_step}%"
     assert win._page_index == 1
 
-    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 4.0)
-    app.processEvents()
-    assert win._page_canvases[0]._zoom > 5.0
-    assert win._page_canvases[0].width() > 3000
-
-    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 5.0)
+    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 8.0)
     app.processEvents()
     assert win._page_index == 1
-    assert win._page_canvases[0]._zoom > 6.5
-    assert win._page_canvases[0].width() > 4000
+    assert win._page_canvases[0]._zoom > 10.5
+    assert win._page_canvases[0].width() > 6000
     v_at_max = win._scroll.verticalScrollBar().value()
     for _ in range(5):
         win._adjust_zoom(+0.10)
         app.processEvents()
     assert win._scroll.verticalScrollBar().value() == v_at_max
     assert win._page_index == 1
-    win._combo_zoom.setCurrentText("650%")
+    win._combo_zoom.setCurrentText("950%")
     win._on_zoom_combo_committed()
     app.processEvents()
     assert win._scroll.verticalScrollBar().value() == v_at_max
     assert win._page_index == 1
+
+    win._page_canvases[0].ensure_rendered()
+    assert win._page_canvases[0]._page_pixmap is not None
+    win._page_canvases[0].release_pixmap()
+    assert win._page_canvases[0]._page_pixmap is None
+    win._page_canvases[0].ensure_rendered()
+    assert win._page_canvases[0]._page_pixmap is not None
 
     # 2. Shift + Click/Drag marquee multi-select, collective move, and Supr (Delete) removal
     c0 = win._page_canvases[0]

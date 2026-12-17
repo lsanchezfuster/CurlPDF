@@ -250,6 +250,8 @@ class PdfPageCanvas(QWidget):
         self._multi_drag_orig: dict[str, tuple] = {}
         self._hovered_comment_id: Optional[str] = None
         self._hovered_markup_id: Optional[str] = None
+        self._last_hover_ts: float = 0.0
+        self._last_hover_pos: Optional[QPointF] = None
         self._form_fields: list[FormFieldInfo] = []
         self._sig_fields: list[SigFieldInfo] = []
         self._active_sig_field_name: Optional[str] = None
@@ -939,18 +941,24 @@ class PdfPageCanvas(QWidget):
         self._refresh_stamp_preview(force=True)
         self.update()
 
+    def release_pixmap(self) -> None:
+        """Release the cached page pixmap cleanly without forcing an immediate repaint."""
+        if self._page_pixmap is not None:
+            self._page_pixmap = None
+            self._rendered_zoom = 0.0
+
     def set_zoom(self, zoom: float, render_now: bool = True) -> None:
         """Set zoom factor (1.0 = 72 DPI / 100%) and resize immediately."""
         self._close_inline_editor()
-        self._zoom = max(0.35, min(7.5, float(zoom)))
+        self._zoom = max(0.35, min(12.0, float(zoom)))
         if self._page is not None:
-            self._page_pixmap = None
-            self._rendered_zoom = 0.0
             self.setFixedSize(
                 max(1, round(self._page_w_pt * self._zoom)),
                 max(1, round(self._page_h_pt * self._zoom)),
             )
             if render_now:
+                self._page_pixmap = None
+                self._rendered_zoom = 0.0
                 self._render_page_pixmap()
             self._refresh_stamp_preview(force=True)
             self.update()
@@ -1382,8 +1390,8 @@ class PdfPageCanvas(QWidget):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         scale = self._zoom * dpr
         max_dim_pt = max(1.0, float(self._page_w_pt), float(self._page_h_pt))
-        if max_dim_pt * scale > 5600.0:
-            scale = 5600.0 / max_dim_pt
+        if max_dim_pt * scale > 8192.0:
+            scale = 8192.0 / max_dim_pt
         pix = self._page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
         widget_w = max(1, round(self._page_w_pt * self._zoom))
         widget_h = max(1, round(self._page_h_pt * self._zoom))
@@ -2409,6 +2417,20 @@ class PdfPageCanvas(QWidget):
         )
 
         if self._drag_mode is None:
+            now_hover = time.monotonic()
+            if (
+                self._last_hover_pos is not None
+                and (now_hover - self._last_hover_ts) < 0.025
+                and math.hypot(
+                    pos_px.x() - self._last_hover_pos.x(),
+                    pos_px.y() - self._last_hover_pos.y(),
+                )
+                < 3.0
+            ):
+                return
+            self._last_hover_ts = now_hover
+            self._last_hover_pos = pos_px
+
             hovered_comment = self._hit_test_comment(pos_pt)
             hovered_markup = (
                 None if hovered_comment is not None else self._hit_test_markup(pos_pt)
@@ -3107,7 +3129,13 @@ class PdfPageCanvas(QWidget):
             self.ensure_rendered()
 
         if self._page_pixmap is not None:
-            painter.drawPixmap(0, 0, self._page_pixmap)
+            if abs(self._rendered_zoom - self._zoom) > 1e-4:
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawPixmap(self.rect(), self._page_pixmap)
+                painter.restore()
+            else:
+                painter.drawPixmap(0, 0, self._page_pixmap)
 
         # Draw text selection highlight in Select mode
         if self._text_selection_rects:
