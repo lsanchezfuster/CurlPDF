@@ -15,7 +15,7 @@ chmod 0755 "$STAGE_DIR"
 mkdir -p "$DIST_DIR"
 mkdir -p "$STAGE_DIR/DEBIAN"
 chmod 0755 "$STAGE_DIR/DEBIAN"
-mkdir -p "$STAGE_DIR/opt/$PKG_NAME/assets"
+mkdir -p "$STAGE_DIR/opt/$PKG_NAME/assets/icons"
 mkdir -p "$STAGE_DIR/usr/bin"
 mkdir -p "$STAGE_DIR/usr/share/applications"
 mkdir -p "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps"
@@ -27,6 +27,7 @@ rsync -a --exclude='__pycache__' --exclude='*.pyc' \
 cp "$ROOT_DIR/requirements.txt" "$STAGE_DIR/opt/$PKG_NAME/requirements.txt"
 cp "$ROOT_DIR/assets/curlpdf.png" "$STAGE_DIR/opt/$PKG_NAME/assets/curlpdf.png"
 cp "$ROOT_DIR/assets/pdf-signer.svg" "$STAGE_DIR/opt/$PKG_NAME/assets/pdf-signer.svg"
+cp "$ROOT_DIR/assets/icons/"*.png "$STAGE_DIR/opt/$PKG_NAME/assets/icons/"
 
 cat > "$STAGE_DIR/opt/$PKG_NAME/run.sh" <<EOF
 #!/usr/bin/env bash

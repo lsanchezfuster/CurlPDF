@@ -3027,9 +3027,16 @@ def test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir: Path, p12_path: Pa
     app.processEvents()
     assert win._page_index == 1
 
+    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 4.0)
+    app.processEvents()
+    assert win._page_canvases[0]._zoom > 5.0
+    assert win._page_canvases[0].width() > 3000
+
     win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 5.0)
     app.processEvents()
     assert win._page_index == 1
+    assert win._page_canvases[0]._zoom > 6.5
+    assert win._page_canvases[0].width() > 4000
     v_at_max = win._scroll.verticalScrollBar().value()
     for _ in range(5):
         win._adjust_zoom(+0.10)
@@ -3107,6 +3114,25 @@ def test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir: Path, p12_path: Pa
         txt = spage.get_text("text")
         assert "Jane Doe" in txt
         assert "12345678A" in txt
+
+    # 5. Icon choices resolution, IconPickerDialog construction & persistence
+    from pdf_signer.dialogs import IconPickerDialog
+    from pdf_signer.settings import APP_ICON_CHOICES, AppSettings, load_settings, resolve_app_icon_path, save_settings
+
+    for ikey in APP_ICON_CHOICES:
+        ip = resolve_app_icon_path(ikey)
+        assert ip is not None and ip.is_file(), f"Missing icon asset for {ikey}"
+    ip_dlg = IconPickerDialog(initial_key="curly_sheet", dark_mode=True, first_run=True)
+    assert ip_dlg.selected_icon_key() == "curly_sheet"
+    ip_dlg._card_buttons["mascot"].setChecked(True)
+    assert ip_dlg.selected_icon_key() == "mascot"
+    ip_dlg.close()
+
+    cfg_file = tmp_dir / "icon_cfg.json"
+    st_in = AppSettings(app_icon="mascot")
+    save_settings(st_in, config_path=cfg_file)
+    st_out = load_settings(config_path=cfg_file)
+    assert st_out.app_icon == "mascot"
 
 
 def main() -> int:

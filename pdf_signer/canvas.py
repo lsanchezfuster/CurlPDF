@@ -942,7 +942,7 @@ class PdfPageCanvas(QWidget):
     def set_zoom(self, zoom: float, render_now: bool = True) -> None:
         """Set zoom factor (1.0 = 72 DPI / 100%) and resize immediately."""
         self._close_inline_editor()
-        self._zoom = max(0.35, min(3.5, float(zoom)))
+        self._zoom = max(0.35, min(7.5, float(zoom)))
         if self._page is not None:
             self._page_pixmap = None
             self._rendered_zoom = 0.0
@@ -1381,12 +1381,16 @@ class PdfPageCanvas(QWidget):
             return
         dpr = max(1.0, float(self.devicePixelRatioF()))
         scale = self._zoom * dpr
+        max_dim_pt = max(1.0, float(self._page_w_pt), float(self._page_h_pt))
+        if max_dim_pt * scale > 5600.0:
+            scale = 5600.0 / max_dim_pt
         pix = self._page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        self._page_pixmap = _fitz_pixmap_to_qpixmap(pix, dpr)
-        self._rendered_zoom = self._zoom
-
         widget_w = max(1, round(self._page_w_pt * self._zoom))
         widget_h = max(1, round(self._page_h_pt * self._zoom))
+        eff_dpr = max(0.25, float(pix.width) / max(1.0, float(widget_w)))
+        self._page_pixmap = _fitz_pixmap_to_qpixmap(pix, eff_dpr)
+        self._rendered_zoom = self._zoom
+
         self.setFixedSize(widget_w, widget_h)
 
     def _refresh_stamp_preview(self, force: bool = False) -> None:

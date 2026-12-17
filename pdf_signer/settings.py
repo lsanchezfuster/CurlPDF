@@ -5,6 +5,8 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -20,6 +22,24 @@ UI_SCALES: dict[str, tuple[str, float]] = {
     "comfortable": ("120%", 1.2),
     "large": ("140%", 1.4),
     "xlarge": ("165%", 1.65),
+}
+
+APP_ICON_CHOICES: dict[str, tuple[str, str, str]] = {
+    "swiss_curl": (
+        "Flat Swiss Curl",
+        "Minimalist vermilion spiral emblem",
+        "assets/icons/curlpdf_swiss_curl.png",
+    ),
+    "curly_sheet": (
+        "Swiss Curly Sheet",
+        "Minimalist curly-haired document",
+        "assets/icons/curlpdf_curly_sheet.png",
+    ),
+    "mascot": (
+        "Cute Mascot",
+        "3D smiling curly PDF character",
+        "assets/icons/curlpdf_mascot.png",
+    ),
 }
 
 
@@ -66,6 +86,7 @@ class AppSettings:
     last_dir: str = ""
     ui_scale: str = "compact"
     theme: str = "light"
+    app_icon: str = ""
     side_panel_width: int = 0
     nav_panel_width: int = 0
     comment_author: str = ""
@@ -168,12 +189,70 @@ def load_settings(config_path: str | Path | None = None) -> AppSettings:
         last_dir=str(raw.get("last_dir", "")),
         ui_scale=str(raw.get("ui_scale", "comfortable")),
         theme=str(raw.get("theme", "light")) if str(raw.get("theme", "light")) in ("light", "dark") else "light",
+        app_icon=(
+            str(raw.get("app_icon", ""))
+            if str(raw.get("app_icon", "")) in APP_ICON_CHOICES
+            else ""
+        ),
         side_panel_width=_safe_nonneg_int(raw.get("side_panel_width", 0), 0),
         nav_panel_width=_safe_nonneg_int(raw.get("nav_panel_width", 0), 0),
         comment_author=str(raw.get("comment_author", "")).strip(),
         recent_files=recent,
         two_page_view=bool(raw.get("two_page_view", False)),
     )
+
+
+def resolve_app_icon_path(icon_key: str) -> Path | None:
+    """Resolve the PNG path for an icon key (defaults to swiss_curl -> fallback curlpdf.png)."""
+    key = icon_key if icon_key in APP_ICON_CHOICES else "swiss_curl"
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    rel = APP_ICON_CHOICES[key][2]
+    cand = base / rel
+    if cand.is_file():
+        return cand
+    fallback = base / "assets" / "curlpdf.png"
+    return fallback if fallback.is_file() else None
+
+
+def install_user_desktop_icon(icon_key: str) -> bool:
+    """Update the user's Linux desktop launcher icon in ~/.local/share/icons/hicolor."""
+    if sys.platform.startswith("win"):
+        return False
+    src = resolve_app_icon_path(icon_key)
+    if src is None or not src.is_file():
+        return False
+    try:
+        from PIL import Image
+
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        data_root = Path(xdg_data) if xdg_data else Path.home() / ".local" / "share"
+        dir_512 = data_root / "icons" / "hicolor" / "512x512" / "apps"
+        dir_256 = data_root / "icons" / "hicolor" / "256x256" / "apps"
+        dir_512.mkdir(parents=True, exist_ok=True)
+        dir_256.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dir_512 / "curlpdf.png")
+        with Image.open(src) as im:
+            im.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS).save(
+                dir_256 / "curlpdf.png"
+            )
+        hicolor_root = data_root / "icons" / "hicolor"
+        for cmd in (
+            ["gtk-update-icon-cache", "-f", "-t", str(hicolor_root)],
+            ["xdg-icon-resource", "forceupdate", "--theme", "hicolor"],
+        ):
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
 
 
 def _atomic_write_private(path: Path, data: bytes) -> None:

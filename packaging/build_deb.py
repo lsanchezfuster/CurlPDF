@@ -89,6 +89,7 @@ def build_deb() -> Path:
             "./opt/",
             f"./opt/{PKG_NAME}/",
             f"./opt/{PKG_NAME}/assets/",
+            f"./opt/{PKG_NAME}/assets/icons/",
             f"./opt/{PKG_NAME}/pdf_signer/",
             "./usr/",
             "./usr/bin/",
@@ -116,6 +117,14 @@ def build_deb() -> Path:
         png256_bytes = (root_dir / "docs" / "logo.png").read_bytes()
         _add_bytes(dtf, f"./opt/{PKG_NAME}/assets/pdf-signer.svg", svg_bytes, now, mode=0o644)
         _add_bytes(dtf, f"./opt/{PKG_NAME}/assets/curlpdf.png", png512_bytes, now, mode=0o644)
+        for ico_png in sorted((root_dir / "assets" / "icons").glob("*.png")):
+            _add_bytes(
+                dtf,
+                f"./opt/{PKG_NAME}/assets/icons/{ico_png.name}",
+                ico_png.read_bytes(),
+                now,
+                mode=0o644,
+            )
         _add_bytes(
             dtf,
             f"./usr/share/icons/hicolor/256x256/apps/{PKG_NAME}.png",

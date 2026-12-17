@@ -7,21 +7,25 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PIL import Image
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
     QColor,
+    QIcon,
     QImage,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from .page_ops import DocumentProperties, parse_page_range
+from .settings import APP_ICON_CHOICES, resolve_app_icon_path
 
 
 def _format_bytes(size: int) -> str:
@@ -502,3 +507,148 @@ def run_with_progress(
             raise err
         raise RuntimeError("Operation cancelled or failed.")
     return result_box["value"]
+
+
+class IconPickerDialog(QDialog):
+    """Dialog letting the user choose between the bundled CurlPDF app icon styles."""
+
+    def __init__(
+        self,
+        initial_key: str = "swiss_curl",
+        dark_mode: bool = False,
+        first_run: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(
+            "Welcome to CurlPDF — Choose Your App Icon"
+            if first_run
+            else "Choose CurlPDF App Icon"
+        )
+        self.setModal(True)
+        self._selected_key = (
+            initial_key if initial_key in APP_ICON_CHOICES else "swiss_curl"
+        )
+
+        if dark_mode:
+            bg, card_bg, fg, sub_fg, border, sel_bg, sel_border = (
+                "#121316",
+                "#1c1d22",
+                "#e4e4e7",
+                "#a1a1aa",
+                "#2e3138",
+                "#252836",
+                "#3b82f6",
+            )
+            btn_bg, accent, accent_fg = "#1e1e20", "#dc2626", "#ffffff"
+        else:
+            bg, card_bg, fg, sub_fg, border, sel_bg, sel_border = (
+                "#f8fafc",
+                "#ffffff",
+                "#0f172a",
+                "#475569",
+                "#cbd5e1",
+                "#eff6ff",
+                "#2563eb",
+            )
+            btn_bg, accent, accent_fg = "#ffffff", "#dc2626", "#ffffff"
+
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {bg}; color: {fg}; }} "
+            f"QLabel {{ color: {fg}; background: transparent; }} "
+            f"QPushButton {{ background-color: {btn_bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 7px; padding: 6px 14px; font-weight: 600; }} "
+            f"QPushButton:hover {{ border-color: {sel_border}; }} "
+            f"QPushButton#IconConfirmBtn {{ background-color: {accent}; color: {accent_fg}; border-color: {accent}; }} "
+            f"QPushButton#IconCardBtn {{ background-color: {card_bg}; border: 2px solid {border}; border-radius: 12px; padding: 12px; }} "
+            f"QPushButton#IconCardBtn:checked {{ background-color: {sel_bg}; border-color: {sel_border}; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        hdr = QLabel(
+            "Choose the icon style for CurlPDF (you can change it anytime from the status bar):"
+            if first_run
+            else "Select an icon style for CurlPDF:"
+        )
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet("font-size: 13px; font-weight: 600;")
+        root.addWidget(hdr)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(12)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._card_buttons: dict[str, QPushButton] = {}
+
+        for key, (title, desc, _rel) in APP_ICON_CHOICES.items():
+            card_btn = QPushButton(self)
+            card_btn.setObjectName("IconCardBtn")
+            card_btn.setCheckable(True)
+            card_btn.setChecked(key == self._selected_key)
+            card_btn.setFixedSize(166, 178)
+            card_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            clay = QVBoxLayout(card_btn)
+            clay.setContentsMargins(8, 10, 8, 8)
+            clay.setSpacing(6)
+
+            img_lbl = QLabel(card_btn)
+            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            img_lbl.setFixedSize(96, 96)
+            icon_p = resolve_app_icon_path(key)
+            if icon_p is not None and icon_p.is_file():
+                pix = QPixmap(str(icon_p))
+                if not pix.isNull():
+                    img_lbl.setPixmap(
+                        pix.scaled(
+                            92,
+                            92,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+            clay.addWidget(img_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+
+            title_lbl = QLabel(title, card_btn)
+            title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+            clay.addWidget(title_lbl)
+
+            desc_lbl = QLabel(desc, card_btn)
+            desc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            desc_lbl.setWordWrap(True)
+            desc_lbl.setStyleSheet(f"font-size: 10px; font-weight: 400; color: {sub_fg};")
+            clay.addWidget(desc_lbl)
+
+            card_btn.toggled.connect(
+                lambda checked, k=key: self._on_card_toggled(k, checked)
+            )
+            self._group.addButton(card_btn)
+            self._card_buttons[key] = card_btn
+            cards_row.addWidget(card_btn)
+
+        root.addLayout(cards_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        if not first_run:
+            cancel_btn = QPushButton("Cancel", self)
+            cancel_btn.clicked.connect(self.reject)
+            btn_row.addWidget(cancel_btn)
+        ok_btn = QPushButton("Use Selected Icon", self)
+        ok_btn.setObjectName("IconConfirmBtn")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(ok_btn)
+        root.addLayout(btn_row)
+        self.setFixedSize(self.sizeHint())
+
+    def _on_card_toggled(self, key: str, checked: bool) -> None:
+        if checked:
+            self._selected_key = key
+
+    def selected_icon_key(self) -> str:
+        return self._selected_key

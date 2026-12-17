@@ -99,6 +99,7 @@ from .cert_utils import CertificateInfo, load_certificate_info
 from .color_picker import ColorSwatchBar
 from .dialogs import (
     DocumentPropertiesDialog,
+    IconPickerDialog,
     PageRangeDialog,
     PdfPasswordDialog,
     SignaturePadDialog,
@@ -150,15 +151,18 @@ from .page_ops import (
 )
 from .presentation import PresentationWindow
 from .settings import (
+    APP_ICON_CHOICES,
     UI_SCALES,
     AppSettings,
     default_comment_author,
     delete_cert_password,
     get_cert_password,
     get_config_path,
+    install_user_desktop_icon,
     load_settings,
     push_recent_file,
     remove_saved_cert,
+    resolve_app_icon_path,
     save_cert_password,
     save_settings,
     upsert_saved_cert,
@@ -1734,6 +1738,17 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
         self.statusBar().setSizeGripEnabled(False)
+        self._btn_app_icon = QToolButton()
+        self._btn_app_icon.setObjectName("StatusThemeBtn")
+        self._btn_app_icon.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self._btn_app_icon.setAutoRaise(True)
+        self._btn_app_icon.setText("Icon")
+        self._btn_app_icon.setToolTip("Choose CurlPDF app icon style")
+        self._btn_app_icon.clicked.connect(self._on_choose_app_icon)
+        self.statusBar().addPermanentWidget(self._btn_app_icon)
+
         self._btn_dark_theme = QToolButton()
         self._btn_dark_theme.setObjectName("StatusThemeBtn")
         self._btn_dark_theme.setToolButtonStyle(
@@ -1817,6 +1832,7 @@ class MainWindow(QMainWindow):
         self._edit_comment_author.setText(s.comment_author)
         self._edit_comment_author.blockSignals(False)
         self._apply_ui_scale(scale_key)
+        self._apply_app_icon(s.app_icon or "swiss_curl", apply_window=bool(s.app_icon))
         self._on_text_style_changed()
         self._on_mark_style_changed()
         self._on_shape_style_changed()
@@ -1824,6 +1840,39 @@ class MainWindow(QMainWindow):
 
         self._rebuild_saved_certs_combo(select_path=s.last_cert_path)
         self._rebuild_recent_menu()
+
+    def _apply_app_icon(self, icon_key: str, apply_window: bool = True) -> None:
+        key = icon_key if icon_key in APP_ICON_CHOICES else "swiss_curl"
+        icon_path = resolve_app_icon_path(key)
+        if icon_path is None or not icon_path.is_file():
+            return
+        qicon = QIcon(str(icon_path))
+        if hasattr(self, "_btn_app_icon"):
+            self._btn_app_icon.setIcon(qicon)
+        if apply_window:
+            self.setWindowIcon(qicon)
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.setWindowIcon(qicon)
+
+    def _on_choose_app_icon(self) -> None:
+        cur = self._settings.app_icon if self._settings.app_icon in APP_ICON_CHOICES else "swiss_curl"
+        dlg = IconPickerDialog(
+            initial_key=cur,
+            dark_mode=self._dark_mode,
+            first_run=False,
+            parent=self,
+        )
+        if dlg.exec() != IconPickerDialog.DialogCode.Accepted:
+            return
+        chosen = dlg.selected_icon_key()
+        if chosen not in APP_ICON_CHOICES:
+            return
+        self._settings.app_icon = chosen
+        self._save_current_settings()
+        self._apply_app_icon(chosen, apply_window=True)
+        install_user_desktop_icon(chosen)
+        self.statusBar().showMessage(f"App icon changed to {APP_ICON_CHOICES[chosen][0]}.")
 
     def _sync_settings_from_ui(self) -> None:
         s = self._settings
@@ -2353,6 +2402,8 @@ class MainWindow(QMainWindow):
             self._act_dark_theme.setIcon(make_svg_icon("moon", icon_norm, icon_act))
         if hasattr(self, "_btn_dark_theme"):
             self._btn_dark_theme.setIconSize(QSize(round(16 * factor), round(16 * factor)))
+        if hasattr(self, "_btn_app_icon"):
+            self._btn_app_icon.setIconSize(QSize(round(16 * factor), round(16 * factor)))
         pg_btn_sz = QSize(round(28 * factor), round(28 * factor))
         pg_ico_sz = QSize(round(18 * factor), round(18 * factor))
         for pbtn, piname in (
