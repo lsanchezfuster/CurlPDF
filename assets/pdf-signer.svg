@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="sheetGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eff2f6"/>
+    </linearGradient>
+    <linearGradient id="curlFront" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#cf6a42"/>
+      <stop offset="55%" stop-color="#b44d26"/>
+      <stop offset="100%" stop-color="#8b3314"/>
+    </linearGradient>
+    <linearGradient id="curlShade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#822f13"/>
+      <stop offset="100%" stop-color="#581c09"/>
+    </linearGradient>
+    <linearGradient id="curlLip" x1="0" y1="0" x2="1" y2="0.8">
+      <stop offset="0%" stop-color="#de7b50"/>
+      <stop offset="100%" stop-color="#b04a24"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle layered ambient shadow -->
+  <rect x="23" y="25" width="76" height="94" rx="16" fill="#0f172a" fill-opacity="0.05"/>
+  <rect x="23" y="23.5" width="76" height="94" rx="16" fill="#0f172a" fill-opacity="0.06"/>
+
+  <!-- Rounded minimalist document body -->
+  <path d="M39 21 H58 C71 21 76 31 82 40 C86 47 92 52 99 53 V101 C99 109.8 91.8 117 83 117 H39 C30.2 117 23 109.8 23 101 V37 C23 28.2 30.2 21 39 21 Z"
+        fill="url(#sheetGrad)" stroke="#d5dce6" stroke-width="1.4"/>
+
+  <!-- Three staggered rounded text bars -->
+  <rect x="36" y="59" width="33" height="6.8" rx="3.4" fill="#7c8699"/>
+  <rect x="36" y="73" width="48" height="6.8" rx="3.4" fill="#7c8699"/>
+  <rect x="36" y="87" width="40" height="6.8" rx="3.4" fill="#7c8699"/>
+
+  <!-- Soft shadow cast under the curl onto the document -->
+  <path d="M55 21 C68 22 72 34 78 44 C82 51 90 56 99 55 L99 51 C91 51 85 45 81 38 C76 29 69 21 55 21 Z"
+        fill="#0f172a" fill-opacity="0.11"/>
+
+  <!-- Deep inner spiral pocket -->
+  <path d="M84 37 C94 34 106 39 106 49 C106 57 96 61 86 58 C78 55 77 44 84 37 Z"
+        fill="url(#curlShade)"/>
+
+  <!-- Main sculpted S-curve curl sweeping from top-right edge -->
+  <path d="M53 21 C69 21 82 22 89 31 C95 39 107 40 107 50 C107 58 96 61 86 57 C76 53 74 44 77 37 C80 30 71 23 53 21 Z"
+        fill="url(#curlFront)"/>
+
+  <!-- Warm highlighted upper crest & inner spiral curl tip -->
+  <path d="M53 21 C68 21 79 23 85 31 C90 38 97 41 103 44 C97 41 91 36 87 29 C81 22 69 21 53 21 Z"
+        fill="url(#curlLip)"/>
+  <path d="M85 43 C90 39 99 41 100 47 C101 52 94 55 88 52 C92 52 96 49 95 46 C94 43 89 42 85 43 Z"
+        fill="#d57147"/>
+  <path d="M88 45 C92 43 96 45 96 48 C96 51 92 52 89 50 C87 49 87 46 88 45 Z"
+        fill="#531908"/>
+</svg>

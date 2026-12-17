@@ -1,0 +1,38 @@
+app-id: io.github.linuxpdfsigner.LinuxPdfSigner
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: linux-pdf-signer
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.secrets
+modules:
+  - name: python-deps
+    buildsystem: simple
+    build-commands:
+      - pip3 install --no-build-isolation --prefix=${FLATPAK_DEST} -r requirements.txt
+    sources:
+      - type: file
+        path: ../requirements.txt
+
+  - name: linux-pdf-signer
+    buildsystem: simple
+    build-commands:
+      - install -d ${FLATPAK_DEST}/share/linux-pdf-signer
+      - cp -r pdf_signer assets ${FLATPAK_DEST}/share/linux-pdf-signer/
+      - install -Dm644 assets/pdf-signer.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/io.github.linuxpdfsigner.LinuxPdfSigner.svg
+      - |
+        cat > ${FLATPAK_DEST}/bin/linux-pdf-signer <<'EOF'
+        #!/bin/sh
+        export PYTHONPATH="/app/share/linux-pdf-signer:${PYTHONPATH}"
+        exec python3 -m pdf_signer "$@"
+        EOF
+        chmod +x ${FLATPAK_DEST}/bin/linux-pdf-signer
+    sources:
+      - type: dir
+        path: ..

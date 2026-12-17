@@ -1,0 +1,17 @@
+# Python environments & caches
+.venv/
+.venv-win/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build & release artifacts
+build/
+dist/
+
+# Logs & temporary files
+*.log
+*.tmp
+pdf_signer_test_output.pdf
