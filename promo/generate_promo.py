@@ -1,30 +1,57 @@
-"""Generate 40-second Horizontal (16:9) & Vertical (9:16) CurlPDF promotional videos."""
+"""Generate high-resolution, visual-first Horizontal (16:9) & Vertical (9:16) CurlPDF promo videos.
+
+Uses live offscreen CurlPDF MainWindow captures, native QPainter antialiasing,
+minimal Apple-style captions, and an enveloping zoomed-in spiral-to-logo finale.
+"""
 
 from __future__ import annotations
 
 import math
+import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import QApplication
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-PROMO_DIR = ROOT_DIR / "promo"
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
+PROMO_DIR = ROOT_DIR / "promo"
 FPS = 30
-DURATION_S = 40.0
+DURATION_S = 36.0
 TOTAL_FRAMES = int(FPS * DURATION_S)
 
 
 # ---------------------------------------------------------------------------
-# Easing & math helpers
+# Easing & window curves
 # ---------------------------------------------------------------------------
 def clamp01(x: float) -> float:
     return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
 
 
 def ease_out_cubic(t: float) -> float:
@@ -39,7 +66,7 @@ def ease_in_out_cubic(t: float) -> float:
 
 def ease_out_back(t: float) -> float:
     t = clamp01(t)
-    c1 = 1.70158
+    c1 = 1.5
     c3 = c1 + 1.0
     return 1.0 + c3 * ((t - 1.0) ** 3) + c1 * ((t - 1.0) ** 2)
 
@@ -47,20 +74,18 @@ def ease_out_back(t: float) -> float:
 def window_alpha(t: float, t0: float, t1: float, fade: float = 0.35) -> float:
     if t < t0 or t > t1:
         return 0.0
-    a_in = clamp01((t - t0) / max(0.05, fade))
-    a_out = clamp01((t1 - t) / max(0.05, fade))
-    return min(a_in, a_out)
+    return min(clamp01((t - t0) / max(0.05, fade)), clamp01((t1 - t) / max(0.05, fade)))
 
 
 # ---------------------------------------------------------------------------
-# Original 120 BPM Electronic Soundtrack (40.0s, Stereo 44.1 kHz)
+# Original 36s 120 BPM Electronic Soundtrack (Stereo 44.1 kHz)
 # ---------------------------------------------------------------------------
 def _midi_hz(midi: float) -> float:
     return 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
 
 
 def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: int = 44100) -> None:
-    """Synthesize a clean, punchy 120 BPM electronic soundtrack synchronized to scenes."""
+    """Synthesize a clean 120 BPM electronic soundtrack synced to the 32.0s logo resolve."""
     n = int(duration_s * sr)
     t = np.arange(n, dtype=np.float64) / sr
     beat_s = 0.5  # 120 BPM
@@ -68,7 +93,6 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
     left = np.zeros(n, dtype=np.float64)
     right = np.zeros(n, dtype=np.float64)
 
-    # Chord progression: Am9 (57,60,64,67,71) -> Fmaj7 (53,57,60,64) -> Cmaj9 (48,55,60,64,67) -> G6 (55,59,62,64)
     chords = [
         ([45, 57, 60, 64, 71], [69, 72, 76, 79, 76, 72, 69, 64]),
         ([41, 53, 57, 60, 64], [69, 72, 76, 77, 76, 72, 69, 65]),
@@ -76,8 +100,8 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
         ([43, 55, 59, 62, 67], [71, 74, 76, 79, 76, 74, 71, 67]),
     ]
 
-    bar_s = 2.0  # 4 beats per chord
-    for bar_idx in range(20):
+    bar_s = 2.0
+    for bar_idx in range(18):
         t_start = bar_idx * bar_s
         if t_start >= duration_s:
             break
@@ -88,145 +112,118 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
         tb = t[i0:i1] - t_start
         len_b = tb[-1] + 1.0 / sr
 
-        # Pause beat & swell before spiral hit (35.8s), then lush finale chord from 35.8s
-        in_riser = 31.0 <= t_start < 35.8
-        is_finale = t_start >= 35.8
+        in_riser = 26.5 <= t_start < 32.0
+        is_finale = t_start >= 32.0
 
         chord_notes, arp_notes = chords[bar_idx % len(chords)]
         if is_finale:
             chord_notes = [48, 55, 60, 64, 67, 72]
 
-        # Warm stereo pad with sidechain pump
         env_pad = np.minimum(tb / 0.12, 1.0) * np.minimum((len_b - tb) / 0.18, 1.0)
         beat_phase = (tb % beat_s) / beat_s
-        sidechain = 0.55 + 0.45 * np.minimum(beat_phase / 0.35, 1.0)
-        if is_finale:
-            sidechain = 1.0
+        sidechain = 1.0 if is_finale else (0.58 + 0.42 * np.minimum(beat_phase / 0.35, 1.0))
 
         pad_l = np.zeros_like(tb)
         pad_r = np.zeros_like(tb)
         for idx_n, m in enumerate(chord_notes):
             f = _midi_hz(m)
-            det = 0.0028 * (1 if idx_n % 2 == 0 else -1)
-            w_l = 0.65 * np.sin(2 * np.pi * f * (1.0 + det) * tb) + 0.20 * np.sin(4 * np.pi * f * tb)
-            w_r = 0.65 * np.sin(2 * np.pi * f * (1.0 - det) * tb) + 0.20 * np.sin(4 * np.pi * f * tb)
-            pad_l += w_l
-            pad_r += w_r
-        pad_gain = 0.075 if not in_riser else 0.055
+            det = 0.0026 * (1 if idx_n % 2 == 0 else -1)
+            pad_l += 0.65 * np.sin(2 * np.pi * f * (1.0 + det) * tb) + 0.18 * np.sin(4 * np.pi * f * tb)
+            pad_r += 0.65 * np.sin(2 * np.pi * f * (1.0 - det) * tb) + 0.18 * np.sin(4 * np.pi * f * tb)
+        pad_gain = 0.078 if not in_riser else 0.055
         left[i0:i1] += pad_l * env_pad * sidechain * pad_gain
         right[i0:i1] += pad_r * env_pad * sidechain * pad_gain
 
-        # Punchy bass root + melodic 8th-note pluck arp (up to 35.8s)
-        if t_start < 35.5:
+        if t_start < 31.8:
             f_bass = _midi_hz(chord_notes[0] - 12)
             for b in range(4):
                 bt0 = t_start + b * beat_s
-                if bt0 >= min(duration_s, 35.8):
+                if bt0 >= min(duration_s, 32.0):
                     break
                 bi0 = int(bt0 * sr)
                 bi1 = min(n, int((bt0 + 0.42) * sr))
                 tb_sub = t[bi0:bi1] - bt0
                 b_env = np.exp(-tb_sub * 6.5) * np.minimum(tb_sub / 0.006, 1.0)
-                sub_sig = (0.8 * np.sin(2 * np.pi * f_bass * tb_sub) + 0.25 * np.sin(4 * np.pi * f_bass * tb_sub)) * b_env * 0.24
+                sub_sig = (0.8 * np.sin(2 * np.pi * f_bass * tb_sub) + 0.22 * np.sin(4 * np.pi * f_bass * tb_sub)) * b_env * 0.22
                 left[bi0:bi1] += sub_sig
                 right[bi0:bi1] += sub_sig
 
-            # Melodic pluck arp (skip during 0-2s subtle intro, or keep soft from 1.0s onward)
             if t_start >= 1.5:
-                step_s = 0.25
                 for step in range(8):
-                    st0 = t_start + step * step_s
-                    if st0 >= min(duration_s, 35.75):
+                    st0 = t_start + step * 0.25
+                    if st0 >= min(duration_s, 31.9):
                         break
                     si0 = int(st0 * sr)
-                    si1 = min(n, int((st0 + 0.23) * sr))
+                    si1 = min(n, int((st0 + 0.22) * sr))
                     ts = t[si0:si1] - st0
                     f_arp = _midi_hz(arp_notes[step % len(arp_notes)])
-                    a_env = np.exp(-ts * 13.0) * np.minimum(ts / 0.004, 1.0)
-                    pluck = (np.sin(2 * np.pi * f_arp * ts) + 0.35 * np.sin(4 * np.pi * f_arp * ts)) * a_env * 0.095
+                    a_env = np.exp(-ts * 13.5) * np.minimum(ts / 0.004, 1.0)
+                    pluck = (np.sin(2 * np.pi * f_arp * ts) + 0.30 * np.sin(4 * np.pi * f_arp * ts)) * a_env * 0.092
                     pan = 0.38 if step % 2 == 0 else 0.62
                     left[si0:si1] += pluck * (1.2 - pan)
                     right[si0:si1] += pluck * pan
 
-    # Kick, snare/clap & hi-hat groove (from 2.0s to 35.5s, skipping beat before impact at 35.5s)
     rng = np.random.default_rng(42)
-    noise_full = rng.standard_normal(n)
-    # Simple bright high-pass noise for hats/snare via first difference
-    hp_noise = np.diff(noise_full, prepend=0.0) * 0.6
-
-    for beat_idx in range(4, 71):
+    hp_noise = np.diff(rng.standard_normal(n), prepend=0.0) * 0.58
+    for beat_idx in range(3, 64):
         bt = beat_idx * beat_s
-        if bt >= 35.2:
+        if bt >= 31.5:
             break
-        # Kick on every beat (except build-up last bar where it doubles to 8ths!)
         bi0 = int(bt * sr)
         bi1 = min(n, int((bt + 0.22) * sr))
         tk = t[bi0:bi1] - bt
-        # Exponential pitch drop 135 Hz -> 46 Hz
         phase_k = 2 * np.pi * (46.0 * tk + (135.0 - 46.0) / 38.0 * (1.0 - np.exp(-38.0 * tk)))
-        k_env = np.exp(-tk * 14.0) * np.minimum(tk / 0.003, 1.0)
-        kick = np.sin(phase_k) * k_env * 0.42
+        kick = np.sin(phase_k) * np.exp(-tk * 14.0) * np.minimum(tk / 0.003, 1.0) * 0.40
         left[bi0:bi1] += kick
         right[bi0:bi1] += kick
 
-        # Crisp clap/snare on beats 1 and 3 of each bar
-        if beat_idx % 2 == 1 and bt < 35.0:
+        if beat_idx % 2 == 1 and bt < 31.2:
             si1 = min(n, int((bt + 0.16) * sr))
             tsn = t[bi0:si1] - bt
-            s_env = np.exp(-tsn * 24.0) * np.minimum(tsn / 0.002, 1.0)
-            sn = (hp_noise[bi0:si1] * 0.5 + 0.45 * np.sin(2 * np.pi * 195.0 * tsn) * np.exp(-tsn * 30.0)) * s_env * 0.22
+            sn = (hp_noise[bi0:si1] * 0.5 + 0.45 * np.sin(2 * np.pi * 195.0 * tsn) * np.exp(-tsn * 30.0)) * np.exp(-tsn * 24.0) * np.minimum(tsn / 0.002, 1.0) * 0.20
             left[bi0:si1] += sn * 0.95
             right[bi0:si1] += sn * 1.05
 
-        # Off-beat hi-hats
         ht = bt + 0.25
-        if ht < 35.3:
+        if ht < 31.5:
             hi0 = int(ht * sr)
             hi1 = min(n, int((ht + 0.07) * sr))
             th = t[hi0:hi1] - ht
-            h_env = np.exp(-th * 55.0) * np.minimum(th / 0.001, 1.0)
-            hat = hp_noise[hi0:hi1] * h_env * 0.09
+            hat = hp_noise[hi0:hi1] * np.exp(-th * 55.0) * np.minimum(th / 0.001, 1.0) * 0.085
             left[hi0:hi1] += hat * 1.1
             right[hi0:hi1] += hat * 0.85
 
-    # Tension sweep riser synchronized to spiraling vortex (31.0s -> 35.8s)
-    r0, r1 = int(31.0 * sr), int(35.8 * sr)
-    tr = t[r0:r1] - 31.0
-    rp = tr / 4.8
-    riser_freq = 220.0 * (2.0 ** (rp * 2.2))
+    # Tension sweep during spiral pull-back (26.5s -> 32.0s)
+    r0, r1 = int(26.5 * sr), int(32.0 * sr)
+    tr = t[r0:r1] - 26.5
+    rp = tr / 5.5
+    riser_freq = 210.0 * (2.0 ** (rp * 2.1))
     riser_phase = 2 * np.pi * np.cumsum(riser_freq) / sr
-    riser_sig = (np.sin(riser_phase) * 0.5 + hp_noise[r0:r1] * 0.22) * (rp ** 1.8) * 0.16
+    riser_sig = (np.sin(riser_phase) * 0.48 + hp_noise[r0:r1] * 0.20) * (rp ** 1.75) * 0.15
     left[r0:r1] += riser_sig
     right[r0:r1] += riser_sig
 
-    # Impact hit + sub boom + bright chime at logo reveal (35.8s)
-    imp0 = int(35.8 * sr)
-    imp1 = min(n, int(39.8 * sr))
-    ti = t[imp0:imp1] - 35.8
-    boom = np.sin(2 * np.pi * (55.0 * ti + 65.0 / 12.0 * (1.0 - np.exp(-12.0 * ti)))) * np.exp(-ti * 2.2) * 0.45
+    # Impact chime + warm sub resolve right as logo locks at t = 32.0s
+    imp0 = int(32.0 * sr)
+    imp1 = min(n, int(35.9 * sr))
+    ti = t[imp0:imp1] - 32.0
+    boom = np.sin(2 * np.pi * (55.0 * ti + 65.0 / 12.0 * (1.0 - np.exp(-12.0 * ti)))) * np.exp(-ti * 2.2) * 0.44
     shimmer = np.zeros_like(ti)
     for idx_c, fm in enumerate((72, 76, 79, 84, 88)):
-        ff = _midi_hz(fm)
-        shimmer += np.sin(2 * np.pi * ff * ti) * np.exp(-ti * (1.2 + idx_c * 0.25))
+        shimmer += np.sin(2 * np.pi * _midi_hz(fm) * ti) * np.exp(-ti * (1.1 + idx_c * 0.25))
     shimmer *= 0.065 * np.minimum(ti / 0.015, 1.0)
     left[imp0:imp1] += boom + shimmer * 1.05
     right[imp0:imp1] += boom + shimmer * 0.95
 
-    # Smooth fade-in (0.0-0.3s) and clean outro fade-out (38.5-40.0s)
     master_env = np.ones(n, dtype=np.float64)
     fi_n = int(0.25 * sr)
     master_env[:fi_n] = np.linspace(0.0, 1.0, fi_n)
-    fo_0 = int(38.4 * sr)
+    fo_0 = int(34.5 * sr)
     master_env[fo_0:] = np.linspace(1.0, 0.0, n - fo_0) ** 1.6
-    left *= master_env
-    right *= master_env
+    left = np.tanh(left * master_env * 1.15) * 0.88
+    right = np.tanh(right * master_env * 1.15) * 0.88
 
-    # Soft tanh limiter to prevent any digital clipping
-    left = np.tanh(left * 1.15) * 0.88
-    right = np.tanh(right * 1.15) * 0.88
-
-    stereo = np.stack([left, right], axis=1)
-    pcm16 = np.clip(stereo * 32767.0, -32767, 32767).astype("<i2")
+    pcm16 = np.clip(np.stack([left, right], axis=1) * 32767.0, -32767, 32767).astype("<i2")
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
@@ -235,171 +232,393 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
 
 
 # ---------------------------------------------------------------------------
-# Visual helpers
+# Live Offscreen In-App Capture Builder
 # ---------------------------------------------------------------------------
-def make_studio_bg(w: int, h: int) -> Image.Image:
-    """Create dark obsidian gradient backdrop with subtle crimson aura and hairline grid."""
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    nx = (xx / w) - 0.5
-    ny = (yy / h) - 0.42
-    dist2 = nx * nx * 1.3 + ny * ny * 1.3
-    glow = np.exp(-dist2 * 4.5)
-    red_glow = np.exp(-(nx * nx * 2.2 + (ny - 0.12) ** 2 * 2.5))
-
-    r = np.clip(13.0 + glow * 15.0 + red_glow * 36.0, 0, 255)
-    g = np.clip(14.0 + glow * 14.0 + red_glow * 8.0, 0, 255)
-    b = np.clip(19.0 + glow * 18.0 + red_glow * 12.0, 0, 255)
-
-    # Subtle architectural hairline grid directly in RGB space
-    step = 72
-    r[::step, :] = np.minimum(255.0, r[::step, :] + 7.0)
-    g[::step, :] = np.minimum(255.0, g[::step, :] + 7.0)
-    b[::step, :] = np.minimum(255.0, b[::step, :] + 9.0)
-    r[:, ::step] = np.minimum(255.0, r[:, ::step] + 7.0)
-    g[:, ::step] = np.minimum(255.0, g[:, ::step] + 7.0)
-    b[:, ::step] = np.minimum(255.0, b[:, ::step] + 9.0)
-
-    arr = np.stack([r, g, b], axis=2).astype(np.uint8)
-    return Image.fromarray(arr, mode="RGB").convert("RGBA")
-
-
-def round_card(img: Image.Image, target_w: int, radius: int = 20) -> Image.Image:
-    w0, h0 = img.size
-    target_h = max(1, round(h0 * (target_w / w0)))
-    resized = img.convert("RGBA").resize((target_w, target_h), Image.Resampling.LANCZOS)
-    mask = Image.new("L", (target_w, target_h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, target_w - 1, target_h - 1], radius=radius, fill=255)
-    resized.putalpha(mask)
-
-    pad = 22
-    out = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
-    sh = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
-    ImageDraw.Draw(sh).rounded_rectangle(
-        [pad, pad + 6, pad + target_w, pad + target_h + 6],
-        radius=radius,
-        fill=(0, 0, 0, 140),
+def _extract_isolated_spiral_pixmap() -> QPixmap:
+    """Extract only the red logarithmic spiral curl from Flat Swiss Curl without its white tile."""
+    src = Path(
+        "/home/lsanchezfuster/.gemini/antigravity/brain/"
+        "f5fab867-3b76-463f-ad68-f78738c9a43f/"
+        "variation_ia_swiss_flat_spiral_icon_1797525055605.jpg"
     )
-    sh = sh.filter(ImageFilter.GaussianBlur(12))
-    out.alpha_composite(sh)
-    out.alpha_composite(resized, (pad, pad))
-    ImageDraw.Draw(out).rounded_rectangle(
-        [pad, pad, pad + target_w - 1, pad + target_h - 1],
-        radius=radius,
-        outline=(255, 255, 255, 42),
-        width=2,
-    )
-    return out
+    if not src.is_file():
+        return QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"))
+
+    from PIL import Image
+
+    im = Image.open(src).convert("RGBA")
+    arr = np.array(im, dtype=np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    # Preserve pure crimson/red regions, fade anti-aliased edge smoothly to transparent
+    redness = r - np.maximum(g, b)
+    alpha = np.clip((redness - 18.0) / 55.0 * 255.0, 0.0, 255.0)
+    arr[:, :, 3] = alpha
+    out_im = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+    qimg = QImage(out_im.tobytes(), out_im.width, out_im.height, QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(qimg.copy())
 
 
-def draw_centered_text(
-    draw: ImageDraw.ImageDraw,
+def capture_live_app_sequences(vertical: bool) -> dict[str, object]:
+    """Capture crisp real MainWindow UI states + page-point coordinate mapper."""
+    from pdf_signer.cert_utils import CertificateInfo
+    from pdf_signer.form_tools import HIGHLIGHT_COLORS, CommentAnnotation, MarkupAnnotation
+    from pdf_signer.main_window import DEFAULT_BASE_ZOOM, MainWindow
+
+    app = QApplication.instance()
+    assert app is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        os.environ["PDF_SIGNER_CONFIG"] = str(Path(td) / "config.json")
+        os.environ["LINUX_PDF_SIGNER_DISABLE_KEYRING"] = "1"
+        tmp_pdf = Path(td) / "Contract.pdf"
+        shutil.copy2(ROOT_DIR / "samples" / "all_features_test.pdf", tmp_pdf)
+
+        win_w, win_h = (1000, 1280) if vertical else (1680, 945)
+        win = MainWindow(initial_pdf=str(tmp_pdf))
+        win._apply_ui_scale("compact")
+        win._apply_app_icon("swiss_curl", apply_window=True)
+        win.resize(win_w, win_h)
+        win.show()
+        app.processEvents()
+
+        now = datetime.now(timezone.utc)
+        win._cert_info = CertificateInfo(
+            common_name="Alex Rivera",
+            organization="CurlPDF",
+            serial_number="ID-948271",
+            issuer_cn="CurlPDF Demo CA",
+            not_before=now,
+            not_after=now,
+            subject_dn="CN=Alex Rivera",
+            p12_path="/demo/alex.p12",
+            source_type="p12",
+            source_label="Alex Rivera",
+        )
+        win._lbl_cert_info.setText("Loaded: Alex Rivera")
+        win._edit_reason.setText("Approved")
+        win._edit_location.setText("Madrid")
+
+        # Keep clean side-panel balance so UI looks crisp and readable
+        win._act_nav_panel.setChecked(False)
+        win._act_comments_panel.setChecked(False)
+        win._side_panel.setVisible(False)
+        win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * (0.98 if vertical else 1.04))
+        c0 = win._page_canvases[0]
+        c0._overlays.clear()
+        c0._markups.clear()
+        c0._comments.clear()
+        c0._shapes.clear()
+        c0._inks.clear()
+        c0.ensure_rendered()
+        app.processEvents()
+
+        def grab_win() -> QPixmap:
+            c0.ensure_rendered()
+            app.processEvents()
+            return win.grab()
+
+        def page_pt_to_win_pt(px_pt: float, py_pt: float) -> tuple[float, float]:
+            p_local = QPointF(px_pt * c0._zoom, py_pt * c0._zoom).toPoint()
+            mapped = c0.mapTo(win, p_local)
+            return float(mapped.x()), float(mapped.y())
+
+        # Helper to find Full Name widget xref cleanly
+        full_name_xref = None
+        copy_chk_xref = None
+        for fld in c0._form_fields:
+            if fld.field_name == "full_name":
+                full_name_xref = fld.xref
+            elif fld.field_name == "chk_copy":
+                copy_chk_xref = fld.xref
+
+        # 1) Progressive Highlight frames (sweep across line 1)
+        win._set_canvas_mode("highlight")
+        hl_frames: list[QPixmap] = []
+        hl_steps = 8
+        for s_i in range(hl_steps + 1):
+            frac = s_i / hl_steps
+            c0._markups[:] = []
+            if frac > 0.02:
+                c0._markups.append(
+                    MarkupAnnotation(
+                        id="p_hl",
+                        page_index=0,
+                        kind="highlight",
+                        x0_pt=58.0,
+                        y0_pt=108.0,
+                        x1_pt=58.0 + 382.0 * frac,
+                        y1_pt=122.4,
+                        color_rgb=HIGHLIGHT_COLORS["yellow"][1],
+                        opacity=0.38,
+                    )
+                )
+            hl_frames.append(grab_win())
+
+        # 2) Progressive Typing frames in Full Name ("Alex Rivera")
+        win._set_canvas_mode("select")
+        typed_name = "Alex Rivera"
+        type_frames: list[QPixmap] = []
+        for k in range(1, len(typed_name) + 1):
+            if full_name_xref is not None:
+                win._on_form_field_changed(0, full_name_xref, typed_name[:k])
+            type_frames.append(grab_win())
+
+        # 3) Check "Send signed copy" + add sticky comment in margin
+        if copy_chk_xref is not None:
+            win._on_form_field_changed(0, copy_chk_xref, True)
+        checked_frame = grab_win()
+
+        c0._comments.append(
+            CommentAnnotation(
+                id="p_cm",
+                page_index=0,
+                x_pt=508.0,
+                y_pt=112.0,
+                text="Ready to sign",
+                color_rgb=(0.98, 0.80, 0.16),
+                author="Alex",
+            )
+        )
+        comment_frame = grab_win()
+
+        # Coordinates in MainWindow space for cursor choreography in Scene 2
+        coords_s2 = {
+            "hl_start": page_pt_to_win_pt(58.0, 115.0),
+            "hl_end": page_pt_to_win_pt(440.0, 115.0),
+            "name_box": page_pt_to_win_pt(210.0, 222.0),
+            "chk_box": page_pt_to_win_pt(268.0, 391.0),
+            "comment_pt": page_pt_to_win_pt(517.0, 121.0),
+        }
+
+        # --- Scene 3: Signing & Live Style Morph ---
+        # Scroll cleanly so prescribed signature box + Sign panel are in prime view
+        win._scroll_to_page(0, y_pt=380.0 if vertical else 310.0)
+        win._tabs.setTabVisible(win._sign_tab_idx, True)
+        win._tabs.setTabVisible(win._inspector_tab_idx, True)
+        win._tabs.setCurrentIndex(win._sign_tab_idx)
+        win._side_panel.setVisible(not vertical)  # Vertical keeps focus crisp on page, Horizontal shows live Sign panel!
+        win._clear_all_signature_boxes()
+        app.processEvents()
+
+        sf = c0._sig_fields[0]
+        pre_sign_frame = grab_win()
+        sig_center_win = page_pt_to_win_pt(
+            (sf.rect_pt[0] + sf.rect_pt[2]) * 0.5,
+            (sf.rect_pt[1] + sf.rect_pt[3]) * 0.5,
+        )
+
+        # Snap signature in place and capture Classic, Calligraphic, and Minimal styles live!
+        c0.set_prescribed_sig_field(sf)
+        win._on_prescribed_sig_clicked(0, sf)
+        win._set_canvas_mode("sign")
+        if vertical:
+            win._side_panel.setVisible(False)
+        app.processEvents()
+
+        style_frames: list[QPixmap] = []
+        for s_key, f_key in (
+            ("classic", "sans"),
+            ("calligraphy", "calligraphy"),
+            ("minimal", "sans"),
+        ):
+            idx_s = win._combo_style.findData(s_key)
+            if idx_s >= 0:
+                win._combo_style.setCurrentIndex(idx_s)
+            idx_f = win._combo_font.findData(f_key)
+            if idx_f >= 0:
+                win._combo_font.setCurrentIndex(idx_f)
+            c0._refresh_stamp_preview(force=True)
+            app.processEvents()
+            style_frames.append(grab_win())
+
+        # --- Scene 4: Full-view Light & Dark captures ---
+        win._act_nav_panel.setChecked(not vertical)
+        win._act_comments_panel.setChecked(False)
+        win._side_panel.setVisible(True)
+        if vertical:
+            win._side_panel.setMaximumHeight(420)
+        win._scroll_to_page(0, y_pt=0.0)
+        win._combo_style.setCurrentIndex(win._combo_style.findData("classic"))
+        c0._refresh_stamp_preview(force=True)
+        win._act_dark_theme.setChecked(False)
+        win.statusBar().showMessage("Ready")
+        light_full = grab_win()
+
+        win._act_dark_theme.setChecked(True)
+        win.statusBar().showMessage("Ready")
+        dark_full = grab_win()
+
+        win.close()
+
+    return {
+        "hl_frames": hl_frames,
+        "type_frames": type_frames,
+        "checked_frame": checked_frame,
+        "comment_frame": comment_frame,
+        "coords_s2": coords_s2,
+        "pre_sign_frame": pre_sign_frame,
+        "sig_center_win": sig_center_win,
+        "style_frames": style_frames,
+        "light_full": light_full,
+        "dark_full": dark_full,
+    }
+
+
+# ---------------------------------------------------------------------------
+# QPainter Studio Drawing Helpers
+# ---------------------------------------------------------------------------
+def paint_background(p: QPainter, w: int, h: int, red_intensity: float = 1.0) -> None:
+    grad = QLinearGradient(0, 0, 0, h)
+    grad.setColorAt(0.0, QColor(12, 13, 18))
+    grad.setColorAt(0.55, QColor(15, 16, 22))
+    grad.setColorAt(1.0, QColor(10, 11, 15))
+    p.fillRect(0, 0, w, h, grad)
+
+    aura = QRadialGradient(QPointF(w * 0.5, h * 0.45), max(w, h) * 0.58)
+    aura.setColorAt(0.0, QColor(185, 32, 36, int(52 * red_intensity)))
+    aura.setColorAt(0.55, QColor(90, 16, 22, int(22 * red_intensity)))
+    aura.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.fillRect(0, 0, w, h, aura)
+
+
+def draw_caption(
+    p: QPainter,
     cx: float,
     y: float,
-    text: str,
-    font: ImageFont.FreeTypeFont,
-    fill: tuple[int, int, int, int],
-) -> None:
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    draw.text((cx - tw * 0.5, y), text, font=font, fill=fill)
-
-
-def draw_pill(
-    draw: ImageDraw.ImageDraw,
-    cx: float,
-    cy: float,
-    w: float,
-    h: float,
-    text: str,
-    font: ImageFont.FreeTypeFont,
-    bg_rgba: tuple[int, int, int, int],
-    border_rgba: tuple[int, int, int, int],
-    text_rgba: tuple[int, int, int, int],
-) -> None:
-    x0, y0, x1, y1 = cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5
-    draw.rounded_rectangle([x0, y0, x1, y1], radius=h * 0.48, fill=bg_rgba, outline=border_rgba, width=2)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    draw.text((cx - tw * 0.5, cy - th * 0.58 - bbox[1] * 0.35), text, font=font, fill=text_rgba)
-
-
-def draw_feature_card(
-    draw: ImageDraw.ImageDraw,
-    x0: float,
-    y0: float,
-    w: float,
-    h: float,
     title: str,
     subtitle: str,
-    f_title: ImageFont.FreeTypeFont,
-    f_sub: ImageFont.FreeTypeFont,
+    f_title: QFont,
+    f_sub: QFont,
     alpha: float,
-    accent: tuple[int, int, int] = (225, 45, 45),
 ) -> None:
     a = clamp01(alpha)
     if a <= 0.01:
         return
-    bg = (26, 28, 35, int(230 * a))
-    border = (255, 255, 255, int(36 * a))
-    draw.rounded_rectangle([x0, y0, x0 + w, y0 + h], radius=18, fill=bg, outline=border, width=2)
-    # Accent pill bar on left edge
-    draw.rounded_rectangle(
-        [x0 + 16, y0 + 18, x0 + 23, y0 + h - 18],
-        radius=4,
-        fill=(accent[0], accent[1], accent[2], int(255 * a)),
-    )
-    draw.text((x0 + 38, y0 + h * 0.22), title, font=f_title, fill=(248, 250, 252, int(255 * a)))
-    draw.text((x0 + 38, y0 + h * 0.56), subtitle, font=f_sub, fill=(168, 178, 196, int(255 * a)))
+    p.save()
+    p.setOpacity(a)
+    p.setFont(f_title)
+    p.setPen(QColor(248, 250, 252))
+    p.drawText(QRectF(0, y, cx * 2.0, 90), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, title)
+    if subtitle:
+        p.setFont(f_sub)
+        p.setPen(QColor(175, 186, 204))
+        p.drawText(
+            QRectF(0, y + 60, cx * 2.0, 54),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            subtitle,
+        )
+    p.restore()
+
+
+def draw_framed_pixmap(
+    p: QPainter,
+    pix: QPixmap,
+    target_rect: QRectF,
+    radius: float = 18.0,
+    alpha: float = 1.0,
+    zoom_crop: tuple[float, float, float] | None = None,
+) -> None:
+    """Draw a sharp, rounded UI window with soft drop shadow and optional camera pan/zoom."""
+    a = clamp01(alpha)
+    if a <= 0.01 or pix.isNull():
+        return
+    p.save()
+    p.setOpacity(a)
+
+    # Subtle outer drop shadow
+    for i in range(4):
+        grow = (i + 1) * 4.5
+        sh_a = int(38 - i * 8)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, sh_a))
+        p.drawRoundedRect(target_rect.adjusted(-grow, -grow + 6, grow, grow + 6), radius + grow * 0.5, radius + grow * 0.5)
+
+    clip = QPainterPath()
+    clip.addRoundedRect(target_rect, radius, radius)
+    p.setClipPath(clip)
+
+    if zoom_crop is None:
+        p.drawPixmap(target_rect, pix, QRectF(0, 0, pix.width(), pix.height()))
+    else:
+        zx, zy, zscale = zoom_crop
+        src_w = pix.width() / zscale
+        src_h = pix.height() / zscale
+        sx = max(0.0, min(pix.width() - src_w, zx * pix.width() - src_w * 0.5))
+        sy = max(0.0, min(pix.height() - src_h, zy * pix.height() - src_h * 0.5))
+        p.drawPixmap(target_rect, pix, QRectF(sx, sy, src_w, src_h))
+
+    p.setClipping(False)
+    p.setPen(QPen(QColor(255, 255, 255, 48), 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(target_rect, radius, radius)
+    p.restore()
+
+
+def draw_cursor(p: QPainter, x: float, y: float, clicking: bool = False, alpha: float = 1.0) -> None:
+    a = clamp01(alpha)
+    if a <= 0.01:
+        return
+    p.save()
+    p.setOpacity(a)
+    if clicking:
+        p.setPen(QPen(QColor(239, 68, 68, 220), 2.5))
+        p.setBrush(QColor(239, 68, 68, 65))
+        p.drawEllipse(QPointF(x, y), 18.0, 18.0)
+
+    arrow = QPainterPath(QPointF(x, y))
+    arrow.lineTo(x, y + 26.0)
+    arrow.lineTo(x + 7.5, y + 20.5)
+    arrow.lineTo(x + 13.5, y + 31.0)
+    arrow.lineTo(x + 18.0, y + 28.5)
+    arrow.lineTo(x + 12.0, y + 18.0)
+    arrow.lineTo(x + 20.5, y + 18.0)
+    arrow.closeSubpath()
+
+    p.setPen(QPen(QColor(255, 255, 255), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(QColor(15, 23, 42))
+    p.drawPath(arrow)
+    p.restore()
+
+
+def draw_pill(p: QPainter, cx: float, cy: float, w: float, h: float, text: str, f: QFont, alpha: float, accent: bool = False) -> None:
+    a = clamp01(alpha)
+    if a <= 0.01:
+        return
+    p.save()
+    p.setOpacity(a)
+    rect = QRectF(cx - w * 0.5, cy - h * 0.5, w, h)
+    if accent:
+        p.setPen(QPen(QColor(239, 68, 68, 210), 1.8))
+        p.setBrush(QColor(220, 38, 38, 52))
+    else:
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1.5))
+        p.setBrush(QColor(255, 255, 255, 20))
+    p.drawRoundedRect(rect, h * 0.5, h * 0.5)
+    p.setFont(f)
+    p.setPen(QColor(248, 250, 252))
+    p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+    p.restore()
 
 
 # ---------------------------------------------------------------------------
-# Video Renderer
+# Main Video Renderer
 # ---------------------------------------------------------------------------
 def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None:
     vertical = height > width
-    bg_base = make_studio_bg(width, height)
+    seq = capture_live_app_sequences(vertical)
 
-    # Load app assets
-    light_raw = Image.open(ROOT_DIR / "docs" / "screenshot-light.png").convert("RGBA")
-    dark_raw = Image.open(ROOT_DIR / "docs" / "screenshot-dark.png").convert("RGBA")
+    spiral_pix = _extract_isolated_spiral_pixmap()
+    full_logo_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"))
+    curly_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_curly_sheet.png"))
+    mascot_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_mascot.png"))
 
-    # Zoomed signature & signing crop (lower center + right sign card area)
-    lw, lh = light_raw.size
-    sig_crop = light_raw.crop((round(lw * 0.28), round(lh * 0.62), round(lw * 0.99), round(lh * 0.98)))
+    f_hero = QFont("DejaVu Sans", 54 if not vertical else 44, QFont.Weight.Bold)
+    f_title = QFont("DejaVu Sans", 34 if not vertical else 31, QFont.Weight.Bold)
+    f_sub = QFont("DejaVu Sans", 19 if not vertical else 18, QFont.Weight.Normal)
+    f_pill = QFont("DejaVu Sans", 16 if not vertical else 16, QFont.Weight.Bold)
+    f_brand = QFont("DejaVu Sans", 64 if not vertical else 58, QFont.Weight.Bold)
+    f_url = QFont("DejaVu Sans", 18 if not vertical else 17, QFont.Weight.Normal)
 
-    # Card sizes tailored cleanly to orientation
-    app_w = round(width * (0.90 if vertical else 0.72))
-    light_card = round_card(light_raw, app_w, radius=18)
-    dark_card = round_card(dark_raw, app_w, radius=18)
-
-    sig_card_w = round(width * (0.88 if vertical else 0.56))
-    sig_card = round_card(sig_crop, sig_card_w, radius=18)
-
-    ico_swiss = Image.open(ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png").convert("RGBA")
-    ico_curly = Image.open(ROOT_DIR / "assets" / "icons" / "curlpdf_curly_sheet.png").convert("RGBA")
-    ico_mascot = Image.open(ROOT_DIR / "assets" / "icons" / "curlpdf_mascot.png").convert("RGBA")
-
-    ico_size_showcase = 190 if not vertical else 185
-    s_swiss = ico_swiss.resize((ico_size_showcase, ico_size_showcase), Image.Resampling.LANCZOS)
-    s_curly = ico_curly.resize((ico_size_showcase, ico_size_showcase), Image.Resampling.LANCZOS)
-    s_mascot = ico_mascot.resize((ico_size_showcase, ico_size_showcase), Image.Resampling.LANCZOS)
-
-    hero_logo_size = 290 if not vertical else 310
-    hero_logo = ico_swiss.resize((hero_logo_size, hero_logo_size), Image.Resampling.LANCZOS)
-
-    # Typography scale
-    f_kicker = ImageFont.truetype(FONT_BOLD, 28 if not vertical else 30)
-    f_hero = ImageFont.truetype(FONT_BOLD, 74 if not vertical else 62)
-    f_h2 = ImageFont.truetype(FONT_BOLD, 50 if not vertical else 44)
-    f_sub = ImageFont.truetype(FONT_REG, 30 if not vertical else 24)
-    f_card_t = ImageFont.truetype(FONT_BOLD, 27 if not vertical else 30)
-    f_card_s = ImageFont.truetype(FONT_REG, 20 if not vertical else 22)
-    f_pill = ImageFont.truetype(FONT_BOLD, 22 if not vertical else 24)
-    f_brand = ImageFont.truetype(FONT_BOLD, 88 if not vertical else 92)
-    f_url = ImageFont.truetype(FONT_REG, 26 if not vertical else 26)
-
-    # Spawn ffmpeg encoding process reading raw RGB24 stdin + wav audio
     cmd = [
         "ffmpeg",
         "-y",
@@ -410,7 +629,7 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
         "-s",
         f"{width}x{height}",
         "-pix_fmt",
-        "rgb24",
+        "rgba",
         "-r",
         str(FPS),
         "-i",
@@ -422,7 +641,7 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
         "-preset",
         "medium",
         "-crf",
-        "18",
+        "17",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -434,493 +653,364 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
         "+faststart",
         str(out_mp4),
     ]
-
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     assert proc.stdin is not None
 
+    frame_img = QImage(width, height, QImage.Format.Format_RGBA8888)
     cx = width * 0.5
-    rng_p = np.random.default_rng(7)
-    # Pre-seeded particles for the spiral finale (initial radius fraction, angle, speed mult, size)
-    particles = [
-        (
-            rng_p.uniform(0.35, 1.05),
-            rng_p.uniform(0.0, 2 * math.pi),
-            rng_p.uniform(0.85, 1.35),
-            rng_p.uniform(3.0, 7.5),
-            idx % 3,
-        )
-        for idx in range(96)
-    ]
+
+    # Precompute target showcase card geometry matching native capture aspect ratio
+    sample_pix: QPixmap = seq["hl_frames"][0]  # type: ignore[assignment]
+    aspect = sample_pix.height() / max(1.0, float(sample_pix.width()))
+    if vertical:
+        card_w = width * 0.92
+        card_h = min(height * 0.72, card_w * aspect)
+        card_w = card_h / aspect
+    else:
+        card_w = width * 0.78
+        card_h = min(height * 0.75, card_w * aspect)
+        card_w = card_h / aspect
+    app_rect = QRectF((width - card_w) * 0.5, height * (0.19 if vertical else 0.195), card_w, card_h)
+
+    hl_frames: list[QPixmap] = seq["hl_frames"]  # type: ignore[assignment]
+    type_frames: list[QPixmap] = seq["type_frames"]  # type: ignore[assignment]
+    checked_frame: QPixmap = seq["checked_frame"]  # type: ignore[assignment]
+    comment_frame: QPixmap = seq["comment_frame"]  # type: ignore[assignment]
+    coords_s2: dict[str, tuple[float, float]] = seq["coords_s2"]  # type: ignore[assignment]
+    pre_sign_frame: QPixmap = seq["pre_sign_frame"]  # type: ignore[assignment]
+    sig_center_win: tuple[float, float] = seq["sig_center_win"]  # type: ignore[assignment]
+    style_frames: list[QPixmap] = seq["style_frames"]  # type: ignore[assignment]
+    light_full: QPixmap = seq["light_full"]  # type: ignore[assignment]
+    dark_full: QPixmap = seq["dark_full"]  # type: ignore[assignment]
+
+    def map_win_to_screen(wx: float, wy: float, rect: QRectF, zcrop: tuple[float, float, float] | None = None) -> tuple[float, float]:
+        nx = wx / max(1.0, float(sample_pix.width()))
+        ny = wy / max(1.0, float(sample_pix.height()))
+        if zcrop is not None:
+            zx, zy, zscale = zcrop
+            src_w = 1.0 / zscale
+            src_h = 1.0 / zscale
+            sx = max(0.0, min(1.0 - src_w, zx - src_w * 0.5))
+            sy = max(0.0, min(1.0 - src_h, zy - src_h * 0.5))
+            nx = (nx - sx) / src_w
+            ny = (ny - sy) / src_h
+        return rect.left() + nx * rect.width(), rect.top() + ny * rect.height()
 
     for f_idx in range(TOTAL_FRAMES):
         t = f_idx / FPS
-        frame = bg_base.copy()
-        draw = ImageDraw.Draw(frame, "RGBA")
+        p = QPainter(frame_img)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.TextAntialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform,
+            True,
+        )
+        paint_background(p, width, height, red_intensity=1.0 if t < 26.5 else 1.35)
 
-        # -------------------- Scene 1: 0.0 - 5.0s Hook --------------------
-        a1 = window_alpha(t, 0.0, 5.15, fade=0.4)
+        # ==================== Scene 1: 0.0 - 4.5s Clean Opening ====================
+        a1 = window_alpha(t, 0.0, 4.7, fade=0.45)
         if a1 > 0.01:
             p_in = ease_out_cubic(t / 0.85)
-            p_in2 = ease_out_cubic((t - 0.55) / 0.85)
-            p_in3 = ease_out_cubic((t - 1.3) / 0.85)
+            p_sub = ease_out_cubic((t - 0.55) / 0.8)
+            p_pills = ease_out_cubic((t - 1.15) / 0.75)
 
-            # Subtle drifting decorative spiral ring in background
-            ring_r = min(width, height) * (0.30 + 0.04 * math.sin(t * 1.3))
-            pts = []
-            for k in range(110):
-                u = k / 109.0
-                ang = u * 3.4 * math.pi + t * 0.55
-                rad = ring_r * (1.0 - 0.72 * u)
-                pts.append((cx + math.cos(ang) * rad, height * 0.52 + math.sin(ang) * rad))
-            draw.line(pts, fill=(225, 45, 45, int(34 * a1)), width=12)
+            # Soft background spiral silhouette rotating gently
+            p.save()
+            p.setOpacity(0.16 * a1 * p_in)
+            bg_s = min(width, height) * 0.72
+            p.translate(cx, height * 0.50)
+            p.rotate(t * 14.0)
+            p.drawPixmap(QRectF(-bg_s * 0.5, -bg_s * 0.5, bg_s, bg_s), spiral_pix, QRectF(0, 0, spiral_pix.width(), spiral_pix.height()))
+            p.restore()
 
-            kicker_y = height * (0.28 if vertical else 0.25) - 24 * (1 - p_in)
-            draw_pill(
-                draw,
-                cx,
-                kicker_y,
-                320 if vertical else 300,
-                46,
-                "MEET CURLPDF",
-                f_pill,
-                (225, 45, 45, int(45 * a1 * p_in)),
-                (239, 68, 68, int(190 * a1 * p_in)),
-                (255, 220, 220, int(255 * a1 * p_in)),
-            )
-
-            h_y = height * (0.37 if vertical else 0.35) + 32 * (1 - p_in)
+            p.save()
+            p.setOpacity(a1 * p_in)
+            p.setFont(f_hero)
+            p.setPen(QColor(248, 250, 252))
+            hy = height * (0.37 if vertical else 0.34) + 28 * (1 - p_in)
             if vertical:
-                draw_centered_text(draw, cx, h_y, "PDF tools shouldn't", f_hero, (248, 250, 252, int(255 * a1 * p_in)))
-                draw_centered_text(draw, cx, h_y + 84, "feel bloated & slow.", f_hero, (248, 250, 252, int(255 * a1 * p_in)))
+                p.drawText(QRectF(40, hy, width - 80, 150), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "PDFs, made\neffortless.")
             else:
-                draw_centered_text(draw, cx, h_y, "PDF tools shouldn't feel", f_hero, (248, 250, 252, int(255 * a1 * p_in)))
-                draw_centered_text(draw, cx, h_y + 88, "heavy or outdated.", f_hero, (248, 250, 252, int(255 * a1 * p_in)))
+                p.drawText(QRectF(40, hy, width - 80, 120), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "PDFs, made effortless.")
+            p.restore()
 
-            s_y = height * (0.55 if vertical else 0.56) + 26 * (1 - p_in2)
-            if vertical:
-                draw_centered_text(draw, cx, s_y, "Lighter and faster than", f_sub, (186, 196, 214, int(255 * a1 * p_in2)))
-                draw_centered_text(draw, cx, s_y + 44, "Adobe Acrobat or Okular.", f_sub, (186, 196, 214, int(255 * a1 * p_in2)))
-            else:
-                draw_centered_text(
-                    draw,
-                    cx,
-                    s_y,
-                    "Lighter, faster, and cleaner than classical software like Adobe & Okular.",
-                    f_sub,
-                    (186, 196, 214, int(255 * a1 * p_in2)),
-                )
+            p.save()
+            p.setOpacity(a1 * p_sub)
+            p.setFont(f_title)
+            p.setPen(QColor(190, 200, 218))
+            sy = height * (0.49 if vertical else 0.45) + 20 * (1 - p_sub)
+            p.drawText(QRectF(40, sy, width - 80, 80), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "Lighter & cleaner than Adobe or Okular.")
+            p.restore()
 
-            if p_in3 > 0.01:
-                pill_y = height * (0.68 if vertical else 0.69)
-                labels = ["100% Free", "Modern Qt6", "Lightweight"]
-                span = 310 if vertical else 245
-                for idx_l, lbl in enumerate(labels):
-                    px_p = cx + (idx_l - 1) * (span if not vertical else 0)
-                    py_p = pill_y + (idx_l * 68 if vertical else 0)
-                    draw_pill(
-                        draw,
-                        px_p,
-                        py_p,
-                        280 if vertical else 218,
-                        48,
-                        lbl,
-                        f_pill,
-                        (255, 255, 255, int(18 * a1 * p_in3)),
-                        (255, 255, 255, int(55 * a1 * p_in3)),
-                        (240, 244, 248, int(255 * a1 * p_in3)),
-                    )
+            if p_pills > 0.01:
+                py = height * (0.62 if vertical else 0.62)
+                for idx_pl, (lbl, acc) in enumerate((("Fast", False), ("Modern", False), ("100% Free", True))):
+                    px = cx + (idx_pl - 1) * (250 if vertical else 235)
+                    draw_pill(p, px, py + 18 * (1 - p_pills), 210, 48, lbl, f_pill, a1 * p_pills, accent=acc)
 
-        # -------------------- Scene 2: 5.0 - 11.5s Light / Dark Wipe --------------------
-        a2 = window_alpha(t, 4.9, 11.7, fade=0.4)
+        # ==================== Scene 2: 4.5 - 12.5s Live In-App Annotate & Fill ====================
+        a2 = window_alpha(t, 4.35, 12.7, fade=0.4)
         if a2 > 0.01:
-            t_loc = t - 4.9
-            p_slide = ease_out_cubic(t_loc / 0.7)
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.075 if vertical else 0.055),
-                "Clean, intuitive & effortless",
-                f_h2,
-                (248, 250, 252, int(255 * a2)),
-            )
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.125 if vertical else 0.118),
-                "Light & Dark themes · Instant startup · Zero clutter",
-                f_sub,
-                (176, 186, 204, int(255 * a2)),
-            )
+            tl = t - 4.35
+            draw_caption(p, cx, height * (0.065 if vertical else 0.05), "Read. Fill. Annotate.", "Real-time text, highlights & comments", f_title, f_sub, a2)
 
-            card_x = round((width - light_card.width) * 0.5)
-            card_y = round(height * (0.28 if vertical else 0.21) + 45 * (1 - p_slide))
+            slide_y = 26 * (1 - ease_out_cubic(tl / 0.6))
+            r2 = app_rect.translated(0, slide_y)
 
-            # Render Light card, then horizontal Dark-mode wipe between t_loc=1.8..4.8
-            wipe_p = ease_in_out_cubic((t_loc - 1.8) / 2.6)
-            composite_card = light_card.copy()
-            split_x = round(composite_card.width * wipe_p)
-            if split_x > 0:
-                dark_slice = dark_card.crop((0, 0, split_x, dark_card.height))
-                composite_card.paste(dark_slice, (0, 0))
-            if a2 < 0.99:
-                alpha_ch = composite_card.getchannel("A").point(lambda v: int(v * a2))
-                composite_card.putalpha(alpha_ch)
-            frame.alpha_composite(composite_card, (card_x, card_y))
+            # Determine active captured frame & smooth pointer path inside MainWindow
+            cur_pix = hl_frames[0]
+            cursor_pt = coords_s2["hl_start"]
+            clicking = False
 
-            if 0.02 < wipe_p < 0.98:
-                gx = card_x + split_x
-                draw.line(
-                    [(gx, card_y + 20), (gx, card_y + light_card.height - 20)],
-                    fill=(239, 68, 68, int(235 * a2)),
-                    width=5,
-                )
+            if tl < 2.3:
+                # Sweep highlight live across text
+                u = ease_in_out_cubic((tl - 0.5) / 1.5)
+                idx_h = min(len(hl_frames) - 1, round(u * (len(hl_frames) - 1)))
+                cur_pix = hl_frames[idx_h]
+                hs, he = coords_s2["hl_start"], coords_s2["hl_end"]
+                cursor_pt = (lerp(hs[0], he[0], u), lerp(hs[1], he[1], u))
+                clicking = 0.04 < u < 0.96
+            elif tl < 5.3:
+                # Move cursor to Full Name box & type "Alex Rivera" live
+                u_move = ease_in_out_cubic((tl - 2.3) / 0.65)
+                he, nb = coords_s2["hl_end"], coords_s2["name_box"]
+                if tl < 2.95:
+                    cur_pix = hl_frames[-1]
+                    cursor_pt = (lerp(he[0], nb[0], u_move), lerp(he[1], nb[1], u_move))
+                    clicking = u_move > 0.88
+                else:
+                    u_type = clamp01((tl - 3.0) / 2.0)
+                    idx_t = min(len(type_frames) - 1, int(u_type * len(type_frames)))
+                    cur_pix = type_frames[idx_t]
+                    cursor_pt = (nb[0] + idx_t * 6.5, nb[1])
+            elif tl < 6.6:
+                u_chk = ease_in_out_cubic((tl - 5.3) / 0.55)
+                nb, cb = coords_s2["name_box"], coords_s2["chk_box"]
+                if tl < 5.95:
+                    cur_pix = type_frames[-1]
+                    cursor_pt = (lerp(nb[0] + 65, cb[0], u_chk), lerp(nb[1], cb[1], u_chk))
+                    clicking = u_chk > 0.85
+                else:
+                    cur_pix = checked_frame
+                    cursor_pt = cb
+            else:
+                u_cm = ease_in_out_cubic((tl - 6.6) / 0.65)
+                cb, cm_pt = coords_s2["chk_box"], coords_s2["comment_pt"]
+                if tl < 7.3:
+                    cur_pix = checked_frame
+                    cursor_pt = (lerp(cb[0], cm_pt[0], u_cm), lerp(cb[1], cm_pt[1], u_cm))
+                    clicking = u_cm > 0.85
+                else:
+                    cur_pix = comment_frame
+                    cursor_pt = cm_pt
 
-            if vertical:
-                draw_centered_text(
-                    draw,
-                    cx,
-                    card_y + light_card.height + 55,
-                    "Read, highlight, fill forms, organize pages",
-                    f_sub,
-                    (210, 218, 232, int(255 * a2)),
-                )
-                draw_centered_text(
-                    draw,
-                    cx,
-                    card_y + light_card.height + 102,
-                    "& sign — without fighting the interface.",
-                    f_sub,
-                    (210, 218, 232, int(255 * a2)),
-                )
+            draw_framed_pixmap(p, cur_pix, r2, radius=18, alpha=a2)
+            sx, sy = map_win_to_screen(cursor_pt[0], cursor_pt[1], r2)
+            draw_cursor(p, sx, sy, clicking=clicking, alpha=a2)
 
-        # -------------------- Scene 3: 11.5 - 18.0s Sharp Signing & Stamps --------------------
-        a3 = window_alpha(t, 11.35, 18.2, fade=0.4)
+        # ==================== Scene 3: 12.5 - 20.5s Live One-Click Sign & Styles ====================
+        a3 = window_alpha(t, 12.35, 20.7, fade=0.4)
         if a3 > 0.01:
-            t_loc = t - 11.35
-            p_in = ease_out_cubic(t_loc / 0.7)
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.07 if vertical else 0.06),
-                "Good-looking results in seconds",
-                f_h2,
-                (248, 250, 252, int(255 * a3)),
-            )
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.12 if vertical else 0.125),
-                "Adaptive vector & calligraphic stamps + PAdES cryptography",
-                f_sub,
-                (176, 186, 204, int(255 * a3)),
-            )
+            tl = t - 12.35
+            draw_caption(p, cx, height * (0.065 if vertical else 0.05), "Sign in one click.", "Switch classic, calligraphic & minimal styles live", f_title, f_sub, a3)
 
-            sc = sig_card.copy()
-            if a3 < 0.99:
-                sc.putalpha(sc.getchannel("A").point(lambda v: int(v * a3)))
+            # Smooth camera zoom-in toward lower signature area
+            z_prog = ease_in_out_cubic(tl / 1.4)
+            z_scale = lerp(1.0, 1.24 if vertical else 1.18, z_prog)
+            zcrop = (0.48 if vertical else 0.56, 0.72, z_scale)
 
-            if vertical:
-                sx = round((width - sc.width) * 0.5)
-                sy = round(height * 0.21 + 36 * (1 - p_in))
-                frame.alpha_composite(sc, (sx, sy))
-                cards = [
-                    ("Official Certificates", "PKCS#12 · Hardware Smartcards · NSS"),
-                    ("Calligraphic & Classic", "Fleur De Leah flourishes & custom PNGs"),
-                    ("Tamper-Evident Trust", "SHA-256 PAdES + RFC 3161 TSA timestamps"),
-                ]
-                cy0 = sy + sc.height + 42
-                for idx_c, (ct, cs) in enumerate(cards):
-                    cp = ease_out_cubic((t_loc - 0.4 - idx_c * 0.4) / 0.55)
-                    draw_feature_card(
-                        draw,
-                        width * 0.08 + (1 - cp) * 40,
-                        cy0 + idx_c * 142,
-                        width * 0.84,
-                        120,
-                        ct,
-                        cs,
-                        f_card_t,
-                        f_card_s,
-                        a3 * cp,
-                    )
+            cur_s3 = pre_sign_frame
+            c_x, c_y = sig_center_win[0] - 90, sig_center_win[1] - 110
+            clicking3 = False
+            if tl < 1.5:
+                u = ease_in_out_cubic((tl - 0.35) / 1.0)
+                c_x = lerp(sig_center_win[0] - 110, sig_center_win[0], u)
+                c_y = lerp(sig_center_win[1] - 130, sig_center_win[1], u)
+                clicking3 = 0.82 < u < 0.98
+            elif tl < 3.4:
+                cur_s3 = style_frames[0]
+                c_x, c_y = sig_center_win
+                clicking3 = tl < 1.75
+            elif tl < 5.6:
+                cur_s3 = style_frames[1]
+                c_x, c_y = sig_center_win[0] + 150, sig_center_win[1] - 30
             else:
-                sx = round(width * 0.045 + 30 * (1 - p_in))
-                sy = round(height * 0.24)
-                frame.alpha_composite(sc, (sx, sy))
-                cards = [
-                    ("Official Certificates", "PKCS#12, DNIe / PKCS#11 & NSS stores"),
-                    ("Good-Looking Stamps", "Calligraphic ink pen, Classic & Seal styles"),
-                    ("Cryptographic Proof", "PAdES SHA-256 + Inspector verification"),
-                ]
-                rx = sx + sc.width + 26
-                rw = width - rx - width * 0.045
-                for idx_c, (ct, cs) in enumerate(cards):
-                    cp = ease_out_cubic((t_loc - 0.4 - idx_c * 0.4) / 0.55)
-                    draw_feature_card(
-                        draw,
-                        rx + (1 - cp) * 40,
-                        height * 0.26 + idx_c * 175,
-                        rw,
-                        144,
-                        ct,
-                        cs,
-                        f_card_t,
-                        f_card_s,
-                        a3 * cp,
-                    )
+                cur_s3 = style_frames[2]
+                c_x, c_y = sig_center_win[0] + 150, sig_center_win[1] - 30
 
-        # -------------------- Scene 4: 18.0 - 24.5s Free All-in-One Features --------------------
-        a4 = window_alpha(t, 17.85, 24.7, fade=0.4)
+            draw_framed_pixmap(p, cur_s3, app_rect, radius=18, alpha=a3, zoom_crop=zcrop)
+            sx, sy = map_win_to_screen(c_x, c_y, app_rect, zcrop=zcrop)
+            draw_cursor(p, sx, sy, clicking=clicking3, alpha=a3)
+
+        # ==================== Scene 4: 20.5 - 26.5s Light/Dark & Customization ====================
+        a4 = window_alpha(t, 20.35, 26.7, fade=0.4)
         if a4 > 0.01:
-            t_loc = t - 17.85
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.08 if vertical else 0.085),
-                "Everything you actually need",
-                f_h2,
-                (248, 250, 252, int(255 * a4)),
-            )
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.135 if vertical else 0.155),
-                "100% Free & Open Source — zero subscriptions or paywalls",
-                f_sub,
-                (239, 108, 108, int(255 * a4)),
-            )
-
-            items = [
-                ("Smart Form Filling", "AcroForm text boxes, dropdowns, Tab navigation & checks"),
-                ("Precision Annotations", "Background highlights, shapes, freehand ink & Ctrl+Z undo"),
-                ("Threaded Comments", "Author tracking, read-only guards, replies & Resolved status"),
-                ("Page Organizer", "Drag-and-drop reorder, extract, merge & permanent rotate"),
-                ("Fluid 800% Reading", "Instant off-screen memory eviction & native two-sided CUPS print"),
-                ("Presentation Ready", "Full-screen presentation mode (F5) & Reader view (F11)"),
-            ]
-            if vertical:
-                cw = width * 0.86
-                ch = 158
-                x0 = (width - cw) * 0.5
-                y_start = height * 0.22
-                for idx_i, (it_t, it_s) in enumerate(items):
-                    cp = ease_out_cubic((t_loc - idx_i * 0.22) / 0.5)
-                    draw_feature_card(
-                        draw,
-                        x0 + (1 - cp) * 35,
-                        y_start + idx_i * (ch + 24),
-                        cw,
-                        ch,
-                        it_t,
-                        it_s,
-                        f_card_t,
-                        f_card_s,
-                        a4 * cp,
-                    )
+            tl = t - 20.35
+            if tl < 3.35:
+                # Silky Light <-> Dark split sweep
+                sub_a = window_alpha(tl, 0.0, 3.35, fade=0.35) * a4
+                draw_caption(p, cx, height * (0.065 if vertical else 0.05), "Make it yours.", "Adaptive Light & Dark themes", f_title, f_sub, sub_a)
+                draw_framed_pixmap(p, light_full, app_rect, radius=18, alpha=sub_a)
+                wipe = ease_in_out_cubic((tl - 0.55) / 2.0)
+                if wipe > 0.01:
+                    split_px = app_rect.left() + app_rect.width() * wipe
+                    p.save()
+                    clip_d = QPainterPath()
+                    clip_d.addRoundedRect(app_rect, 18, 18)
+                    p.setClipPath(clip_d)
+                    p.setClipRect(QRectF(app_rect.left(), app_rect.top(), app_rect.width() * wipe, app_rect.height()), Qt.ClipOperation.IntersectClip)
+                    p.setOpacity(sub_a)
+                    p.drawPixmap(app_rect, dark_full, QRectF(0, 0, dark_full.width(), dark_full.height()))
+                    p.restore()
+                    if 0.02 < wipe < 0.98:
+                        p.save()
+                        p.setOpacity(sub_a)
+                        p.setPen(QPen(QColor(239, 68, 68), 3.5))
+                        p.drawLine(QPointF(split_px, app_rect.top() + 8), QPointF(split_px, app_rect.bottom() - 8))
+                        p.restore()
             else:
-                cols = 2
-                gap_x = 34
-                gap_y = 28
-                cw = (width * 0.84 - gap_x) / 2.0
-                ch = 175
-                x_left = width * 0.08
-                y_start = height * 0.26
-                for idx_i, (it_t, it_s) in enumerate(items):
-                    col = idx_i % cols
-                    row = idx_i // cols
-                    cp = ease_out_cubic((t_loc - idx_i * 0.22) / 0.5)
-                    draw_feature_card(
-                        draw,
-                        x_left + col * (cw + gap_x),
-                        y_start + row * (ch + gap_y) + (1 - cp) * 24,
-                        cw,
-                        ch,
-                        it_t,
-                        it_s,
-                        f_card_t,
-                        f_card_s,
-                        a4 * cp,
-                    )
+                # Clean animated 3-icon & cross-OS reveal
+                tl2 = tl - 3.05
+                sub_a = clamp01(tl2 / 0.4) * a4
+                draw_caption(p, cx, height * (0.14 if vertical else 0.14), "Customizable & Free.", "Available on Linux, Windows & macOS", f_title, f_sub, sub_a)
+                ico_sz = 200 if not vertical else 190
+                spacing = 320 if vertical else 340
+                iy_base = height * (0.42 if vertical else 0.44)
+                for idx_i, (lbl, ipix) in enumerate((("Swiss Curl", full_logo_pix), ("Curly Sheet", curly_pix), ("Mascot", mascot_pix))):
+                    pop = ease_out_back((tl2 - idx_i * 0.18) / 0.55)
+                    if pop <= 0.01:
+                        continue
+                    sc = ico_sz * clamp01(pop)
+                    dy = math.sin(t * 2.8 + idx_i * 1.3) * 6.0
+                    ix = cx + (idx_i - 1) * spacing
+                    p.save()
+                    p.setOpacity(sub_a * clamp01(pop))
+                    p.drawPixmap(QRectF(ix - sc * 0.5, iy_base + dy - sc * 0.5, sc, sc), ipix, QRectF(0, 0, ipix.width(), ipix.height()))
+                    p.setFont(f_sub)
+                    p.setPen(QColor(215, 224, 238))
+                    p.drawText(QRectF(ix - 130, iy_base + ico_sz * 0.5 + 18, 260, 44), Qt.AlignmentFlag.AlignCenter, lbl)
+                    p.restore()
 
-        # -------------------- Scene 5: 24.5 - 31.0s Customizable & All OS --------------------
-        a5 = window_alpha(t, 24.35, 31.2, fade=0.4)
-        if a5 > 0.01:
-            t_loc = t - 24.35
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.085 if vertical else 0.085),
-                "Highly customizable. Everywhere.",
-                f_h2,
-                (248, 250, 252, int(255 * a5)),
-            )
-            draw_centered_text(
-                draw,
-                cx,
-                height * (0.14 if vertical else 0.155),
-                "Choose your own app icon · Scale UI 100%–165% · Light & Dark",
-                f_sub,
-                (176, 186, 204, int(255 * a5)),
-            )
-
-            icons_show = [
-                ("Flat Swiss Curl", s_swiss),
-                ("Curly Sheet", s_curly),
-                ("Cute Mascot", s_mascot),
-            ]
-            icon_y = round(height * (0.31 if vertical else 0.34))
-            spacing = 310 if vertical else 340
-            for idx_ic, (iname, ic_img) in enumerate(icons_show):
-                cp = ease_out_back((t_loc - idx_ic * 0.28) / 0.65)
-                if cp <= 0.01:
-                    continue
-                float_dy = math.sin(t * 2.6 + idx_ic * 1.4) * 7.0
-                ix = round(cx + (idx_ic - 1) * spacing - ic_img.width * 0.5)
-                iy = round(icon_y + float_dy + (1 - clamp01(cp)) * 30)
-                ic_copy = ic_img.copy()
-                if a5 < 0.99:
-                    ic_copy.putalpha(ic_copy.getchannel("A").point(lambda v: int(v * a5)))
-                frame.alpha_composite(ic_copy, (ix, iy))
-                draw_centered_text(
-                    draw,
-                    cx + (idx_ic - 1) * spacing,
-                    iy + ic_img.height + 16,
-                    iname,
-                    f_card_s,
-                    (226, 232, 240, int(255 * a5 * clamp01(cp))),
-                )
-
-            p_os = ease_out_cubic((t_loc - 1.3) / 0.6)
-            os_y = height * (0.56 if vertical else 0.68)
-            draw_centered_text(
-                draw,
-                cx,
-                os_y,
-                "Runs natively across all major operating systems",
-                f_sub,
-                (200, 210, 224, int(255 * a5 * p_os)),
-            )
-            os_pills = ["Linux (.deb)", "Windows", "macOS"]
-            for idx_o, o_lbl in enumerate(os_pills):
-                px = cx + (idx_o - 1) * (275 if vertical else 260)
-                py = os_y + (95 if vertical else 76)
-                draw_pill(
-                    draw,
-                    px,
-                    py,
-                    240 if vertical else 225,
-                    54,
-                    o_lbl,
-                    f_pill,
-                    (225, 45, 45, int(40 * a5 * p_os)),
-                    (239, 68, 68, int(200 * a5 * p_os)),
-                    (255, 240, 240, int(255 * a5 * p_os)),
-                )
-
-        # -------------------- Scene 6: 31.0 - 40.0s Swirling Spiral -> Logo --------------------
-        if t >= 30.85:
-            a6_in = clamp01((t - 30.85) / 0.4)
+        # ==================== Scene 5: 26.5 - 36.0s Enveloping Zoomed-In Spiral -> Logo ====================
+        if t >= 26.35:
+            a5 = clamp01((t - 26.35) / 0.45)
             logo_cx = cx
-            logo_cy = height * (0.40 if vertical else 0.37)
+            logo_cy = height * (0.41 if vertical else 0.39)
+            base_size = 290.0 if not vertical else 280.0
 
-            # Swirling contracting multi-arm logarithmic vortex (30.85s -> 35.8s)
-            p_swirl = clamp01((t - 30.95) / 4.85)
-            # Angular spin accelerates smoothly toward 35.8s
-            spin = (p_swirl ** 1.85) * 16.5
+            # Pull-back progress 0.0 (deep inside giant spiral) -> 1.0 (locked on logo)
+            p_zoom = clamp01((t - 26.45) / 5.55)
+            k = ease_out_cubic(p_zoom)
 
-            if p_swirl < 1.0:
-                swirl_fade = a6_in * (1.0 - clamp01((p_swirl - 0.88) / 0.12))
-                max_r = min(width, height) * (0.58 * (1.0 - 0.78 * ease_in_out_cubic(p_swirl)))
-                for arm in range(3):
-                    arm_off = arm * (2.0 * math.pi / 3.0)
-                    pts = []
-                    steps_s = 120
-                    for k in range(steps_s):
-                        u = k / (steps_s - 1.0)
-                        # True logarithmic inward curl
-                        theta = spin + arm_off + u * 3.8 * math.pi
-                        rad = max(6.0, max_r * math.exp(-2.15 * u))
-                        pts.append((logo_cx + math.cos(theta) * rad, logo_cy + math.sin(theta) * rad))
-                    col_rgb = (235, 52, 46) if arm == 0 else ((205, 34, 34) if arm == 1 else (255, 118, 92))
-                    w_arm = round(16 - arm * 3 - p_swirl * 5)
-                    draw.line(pts, fill=(col_rgb[0], col_rgb[1], col_rgb[2], int(215 * swirl_fade)), width=max(4, w_arm))
+            # Scale plunges dramatically from 9.0x down to 0.72x (matching the spiral size inside the 1.0x tile)
+            scale_spiral = 9.0 ** (1.0 - k)
+            rot_deg = -300.0 * (1.0 - k)
 
-                # Orbiting glowing particles pulled into center
-                for r_f, a0, spd, psz, col_i in particles:
-                    rad_p = min(width, height) * 0.56 * r_f * (1.0 - 0.90 * ease_in_out_cubic(p_swirl))
-                    ang_p = a0 + spin * spd
-                    px = logo_cx + math.cos(ang_p) * rad_p
-                    py = logo_cy + math.sin(ang_p) * rad_p
-                    p_col = (248, 90, 72) if col_i == 0 else ((255, 210, 200) if col_i == 1 else (210, 32, 32))
-                    draw.ellipse(
-                        [px - psz, py - psz, px + psz, py + psz],
-                        fill=(p_col[0], p_col[1], p_col[2], int(200 * swirl_fade)),
+            # Sweeping enveloping crimson ribbon backdrop during zoomed-in phase
+            if p_zoom < 0.98:
+                sweep_a = a5 * (1.0 - clamp01((p_zoom - 0.72) / 0.26))
+                p.save()
+                p.setOpacity(sweep_a * 0.55)
+                p.translate(logo_cx, logo_cy)
+                p.rotate(rot_deg * 0.65)
+                for arm in range(2):
+                    path = QPainterPath()
+                    max_r = min(width, height) * (1.25 * (1.0 - 0.78 * k))
+                    pts_arm: list[QPointF] = []
+                    for s_k in range(95):
+                        u = s_k / 94.0
+                        ang = arm * math.pi + u * 3.4 * math.pi
+                        rad = max(8.0, max_r * math.exp(-1.9 * u))
+                        pts_arm.append(QPointF(math.cos(ang) * rad, math.sin(ang) * rad))
+                    path.moveTo(pts_arm[0])
+                    for pt_s in pts_arm[1:]:
+                        path.lineTo(pt_s)
+                    pen_s = QPen(
+                        QColor(220, 38, 38) if arm == 0 else QColor(153, 27, 27),
+                        max(6.0, 48.0 * (1.0 - 0.75 * k)),
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
                     )
+                    p.setPen(pen_s)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawPath(path)
+                p.restore()
 
-            # Musical impact shockwave & official logo reveal at t = 35.8s
-            if t >= 35.45:
-                if t >= 35.75:
-                    p_ring = clamp01((t - 35.75) / 1.05)
-                    r_wave = min(width, height) * (0.08 + 0.45 * ease_out_cubic(p_ring))
-                    ring_a = int(210 * (1.0 - p_ring) ** 1.6)
-                    draw.ellipse(
-                        [logo_cx - r_wave, logo_cy - r_wave, logo_cx + r_wave, logo_cy + r_wave],
-                        outline=(239, 68, 68, ring_a),
-                        width=max(2, round(10 * (1.0 - p_ring))),
-                    )
+            # As spiral finishes pulling back (p_zoom >= 0.84), the squircle tile blooms into full official logo!
+            tile_blend = ease_out_cubic((p_zoom - 0.84) / 0.16)
+            if tile_blend < 0.99:
+                p.save()
+                p.setOpacity(a5 * (1.0 - tile_blend))
+                p.translate(logo_cx, logo_cy)
+                p.rotate(rot_deg)
+                sz = base_size * scale_spiral
+                p.drawPixmap(QRectF(-sz * 0.5, -sz * 0.5, sz, sz), spiral_pix, QRectF(0, 0, spiral_pix.width(), spiral_pix.height()))
+                p.restore()
 
-                p_logo = ease_out_back((t - 35.45) / 0.75)
-                sc_logo = max(0.05, 0.25 + 0.75 * p_logo)
-                l_w = max(8, round(hero_logo.width * sc_logo))
-                l_h = max(8, round(hero_logo.height * sc_logo))
-                rot_deg = (1.0 - clamp01((t - 35.45) / 0.55)) * 120.0
-                logo_frame = hero_logo.resize((l_w, l_h), Image.Resampling.LANCZOS)
-                if rot_deg > 0.5:
-                    logo_frame = logo_frame.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
-                l_alpha = clamp01((t - 35.45) / 0.35)
-                if l_alpha < 0.99:
-                    logo_frame.putalpha(logo_frame.getchannel("A").point(lambda v: int(v * l_alpha)))
-                frame.alpha_composite(
-                    logo_frame,
-                    (round(logo_cx - logo_frame.width * 0.5), round(logo_cy - logo_frame.height * 0.5)),
+            if tile_blend > 0.01:
+                p.save()
+                p.setOpacity(a5 * tile_blend)
+                pop_s = 1.0 + 0.05 * math.sin(clamp01((t - 32.0) / 0.55) * math.pi) if t >= 32.0 else (0.92 + 0.08 * tile_blend)
+                sz_f = base_size * pop_s
+                p.drawPixmap(
+                    QRectF(logo_cx - sz_f * 0.5, logo_cy - sz_f * 0.5, sz_f, sz_f),
+                    full_logo_pix,
+                    QRectF(0, 0, full_logo_pix.width(), full_logo_pix.height()),
                 )
+                p.restore()
 
-            # Final wordmark lockup (36.1s -> 40.0s)
-            if t >= 36.1:
-                p_txt = ease_out_cubic((t - 36.1) / 0.65)
-                p_url = ease_out_cubic((t - 36.5) / 0.65)
-                y_brand = logo_cy + hero_logo.height * 0.5 + (55 if vertical else 38) + 20 * (1 - p_txt)
-                draw_centered_text(draw, cx, y_brand, "CurlPDF", f_brand, (248, 250, 252, int(255 * p_txt)))
-                draw_centered_text(
-                    draw,
-                    cx,
-                    y_brand + 104,
-                    "Light · Modern · Free & Open Source",
-                    f_sub,
-                    (239, 108, 108, int(255 * p_url)),
-                )
-                draw_centered_text(
-                    draw,
-                    cx,
-                    y_brand + 158,
-                    "github.com/lsanchezfuster/CurlPDF",
-                    f_url,
-                    (176, 186, 204, int(255 * p_url)),
-                )
+            # Musical impact radial pulse at t=32.0s
+            if 32.0 <= t <= 33.2:
+                rp = clamp01((t - 32.0) / 1.15)
+                rw = min(width, height) * (0.14 + 0.40 * ease_out_cubic(rp))
+                ra = int(190 * ((1.0 - rp) ** 1.7))
+                p.save()
+                p.setPen(QPen(QColor(239, 68, 68, ra), max(1.5, 6.0 * (1.0 - rp))))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(logo_cx, logo_cy), rw, rw)
+                p.restore()
 
-        proc.stdin.write(frame.convert("RGB").tobytes())
+            # Final crisp CurlPDF wordmark lockup
+            if t >= 32.15:
+                pt = ease_out_cubic((t - 32.15) / 0.65)
+                pu = ease_out_cubic((t - 32.55) / 0.65)
+                yb = logo_cy + base_size * 0.5 + (42 if vertical else 30) + 18 * (1 - pt)
+                p.save()
+                p.setOpacity(pt)
+                p.setFont(f_brand)
+                p.setPen(QColor(248, 250, 252))
+                p.drawText(QRectF(0, yb, width, 110), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "CurlPDF")
+                p.restore()
+
+                p.save()
+                p.setOpacity(pu)
+                p.setFont(f_sub)
+                p.setPen(QColor(239, 108, 108))
+                p.drawText(QRectF(0, yb + 96, width, 46), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "Free · Open Source · Cross-Platform")
+                p.setFont(f_url)
+                p.setPen(QColor(176, 186, 204))
+                p.drawText(QRectF(0, yb + 142, width, 42), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "github.com/lsanchezfuster/CurlPDF")
+                p.restore()
+
+        p.end()
+        ptr = frame_img.constBits()
+        proc.stdin.write(bytes(ptr)[: width * height * 4])
 
     proc.stdin.close()
-    stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
     rc = proc.wait()
     if rc != 0:
-        raise RuntimeError(f"ffmpeg failed ({rc}): {stderr_out}")
+        raise RuntimeError(f"ffmpeg failed ({rc}): {err}")
 
 
 def main() -> None:
     PROMO_DIR.mkdir(parents=True, exist_ok=True)
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+
     wav_path = PROMO_DIR / "curlpdf_soundtrack.wav"
-    print("Synthesizing 40s stereo soundtrack...")
+    print("Synthesizing 36s stereo soundtrack...")
     synthesize_soundtrack(wav_path)
 
     horiz_mp4 = PROMO_DIR / "curlpdf_promo_horizontal.mp4"
