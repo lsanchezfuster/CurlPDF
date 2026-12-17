@@ -12,6 +12,14 @@
   Built with Python, Qt 6 (PySide6), PyMuPDF, and pyHanko — fast startup, crisp rendering, and native PAdES PDF signatures with live adaptive vector stamps.
 </p>
 
+<p align="center">
+  <strong><a href="https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb">Download curlpdf_0.1.0_all.deb (Debian / Ubuntu / Linux Mint)</a></strong>
+  &nbsp;·&nbsp;
+  <a href="#quick-install-debian--ubuntu--linux-mint">Install Guide</a>
+  &nbsp;·&nbsp;
+  <a href="dist/curlpdf_0.1.0_all.deb">View in Repo</a>
+</p>
+
 ---
 
 ## First View
@@ -21,6 +29,35 @@
 
 ### Dark Mode
 ![CurlPDF Dark Mode](docs/screenshot-dark.png)
+
+---
+
+## Quick Install (Debian / Ubuntu / Linux Mint)
+
+The prebuilt `.deb` installer is included directly in this repository at [`dist/curlpdf_0.1.0_all.deb`](dist/curlpdf_0.1.0_all.deb) (and attached on the **Releases** page for tagged releases).
+
+- **Direct download:** [Download `curlpdf_0.1.0_all.deb`](https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb)
+
+Or download and install from the terminal:
+
+```bash
+wget https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb
+sudo apt install ./curlpdf_0.1.0_all.deb
+```
+
+Launch **CurlPDF** from your Applications menu or run:
+
+```bash
+curlpdf
+```
+
+Uninstall at any time with:
+
+```bash
+sudo apt remove curlpdf
+```
+
+> **Note:** On first install, the `.deb` creates an isolated Python virtual environment in `/opt/curlpdf/.venv` and installs the dependencies listed in `requirements.txt`.
 
 ---
 
@@ -48,30 +85,12 @@
 
 ---
 
-## Installation (Debian / Ubuntu / Linux Mint)
-
-Download `curlpdf_0.1.0_all.deb` from the **Releases** page and install:
-
-```bash
-sudo apt install ./curlpdf_0.1.0_all.deb
-```
-
-Launch **CurlPDF** from your application menu or run:
-
-```bash
-curlpdf
-```
-
-> **Note:** On first install, the `.deb` creates an isolated Python virtual environment in `/opt/curlpdf/.venv` and installs the dependencies in `requirements.txt`.
-
----
-
 ## Run from Source
 
 ### Linux
 
 ```bash
-git clone https://github.com/<your-username>/CurlPDF.git
+git clone https://github.com/lsanchezfuster/CurlPDF.git
 cd CurlPDF
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -83,7 +102,7 @@ python3 -m venv .venv
 ### Windows
 
 ```powershell
-git clone https://github.com/<your-username>/CurlPDF.git
+git clone https://github.com/lsanchezfuster/CurlPDF.git
 cd CurlPDF
 py -m venv .venv-win
 .\.venv-win\Scripts\pip install -r requirements.txt

@@ -9,7 +9,8 @@ __pycache__/
 
 # Build & release artifacts
 build/
-dist/
+dist/*
+!dist/*.deb
 
 # Logs & temporary files
 *.log
