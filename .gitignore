@@ -16,3 +16,7 @@ dist/*
 *.log
 *.tmp
 pdf_signer_test_output.pdf
+
+# Generated promotional media
+promo/*.mp4
+promo/*.wav
