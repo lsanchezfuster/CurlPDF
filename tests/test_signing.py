@@ -2996,6 +2996,119 @@ def test_new_features_and_windows_compat(
     wnav.close()
 
 
+def test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir: Path, p12_path: Path) -> None:
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    from pdf_signer.form_tools import ShapeAnnotation, TextOverlay
+    from pdf_signer.main_window import DEFAULT_BASE_ZOOM, MainWindow
+    from pdf_signer.stamp import StampConfig, generate_stamp_pdf
+
+    app = QApplication.instance()
+    assert app is not None
+
+    multi_pdf = tmp_dir / "zoom_multi.pdf"
+    doc = pymupdf.open()
+    for idx in range(4):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text(pymupdf.Point(72, 100), f"Zoom stability page {idx + 1}", fontsize=14)
+    doc.save(str(multi_pdf))
+    doc.close()
+
+    win = MainWindow(initial_pdf=str(multi_pdf))
+    win.show()
+    app.processEvents()
+
+    # 1. Zoom anchoring & hard clamp at 500% limit (no page movement when pushing Ctrl++ past limit)
+    win._scroll_to_page(1)
+    app.processEvents()
+    assert win._page_index == 1
+    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 2.0)
+    app.processEvents()
+    assert win._page_index == 1
+
+    win._apply_zoom_to_all(DEFAULT_BASE_ZOOM * 5.0)
+    app.processEvents()
+    assert win._page_index == 1
+    v_at_max = win._scroll.verticalScrollBar().value()
+    for _ in range(5):
+        win._adjust_zoom(+0.10)
+        app.processEvents()
+    assert win._scroll.verticalScrollBar().value() == v_at_max
+    assert win._page_index == 1
+    win._combo_zoom.setCurrentText("650%")
+    win._on_zoom_combo_committed()
+    app.processEvents()
+    assert win._scroll.verticalScrollBar().value() == v_at_max
+    assert win._page_index == 1
+
+    # 2. Shift + Click/Drag marquee multi-select, collective move, and Supr (Delete) removal
+    c0 = win._page_canvases[0]
+    ov1 = TextOverlay(id="m_ov1", page_index=0, x_pt=60.0, y_pt=80.0, text="Item One")
+    ov2 = TextOverlay(id="m_ov2", page_index=0, x_pt=140.0, y_pt=110.0, text="Item Two")
+    sh1 = ShapeAnnotation(id="m_sh1", page_index=0, kind="rect", x0_pt=260.0, y0_pt=220.0, x1_pt=320.0, y1_pt=260.0)
+    c0._overlays.extend([ov1, ov2])
+    c0._shapes.append(sh1)
+    c0.select_item(None)
+    win._set_canvas_mode("select")
+
+    def _mouse(etype: QEvent.Type, pt_x: float, pt_y: float, mods: Qt.KeyboardModifier) -> QMouseEvent:
+        px = QPointF(pt_x * c0._zoom, pt_y * c0._zoom)
+        return QMouseEvent(etype, px, px, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, mods)
+
+    # Shift + Drag marquee over ov1 & ov2 (leaving sh1 outside)
+    c0.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, 40.0, 60.0, Qt.KeyboardModifier.ShiftModifier))
+    c0.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, 220.0, 150.0, Qt.KeyboardModifier.ShiftModifier))
+    c0.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, 220.0, 150.0, Qt.KeyboardModifier.ShiftModifier))
+    assert c0._selected_item_ids == {"m_ov1", "m_ov2"}
+
+    # Shift + Click on sh1 toggles it into multi-selection
+    c0.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, 280.0, 240.0, Qt.KeyboardModifier.ShiftModifier))
+    c0.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, 280.0, 240.0, Qt.KeyboardModifier.ShiftModifier))
+    assert c0._selected_item_ids == {"m_ov1", "m_ov2", "m_sh1"}
+
+    # Dragging one selected item moves all selected items together
+    c0.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, 68.0, 86.0, Qt.KeyboardModifier.NoModifier))
+    c0.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, 88.0, 106.0, Qt.KeyboardModifier.NoModifier))
+    c0.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, 88.0, 106.0, Qt.KeyboardModifier.NoModifier))
+    assert abs(ov1.x_pt - 80.0) < 2.0 and abs(ov2.x_pt - 160.0) < 2.0
+    assert abs(sh1.x0_pt - 280.0) < 2.0
+
+    # Delete removes all selected items at once
+    c0.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
+    assert len(c0._overlays) == 0
+    assert len(c0._shapes) == 0
+    assert len(c0._selected_item_ids) == 0
+
+    # 3. Supr (Key_Delete) removes active signature preview box cleanly
+    c0.set_signature_rect_pt((72.0, 500.0, 272.0, 580.0))
+    app.processEvents()
+    assert c0.get_signature_rect_pt() is not None
+    assert win._sig_page_index == 0
+    win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    assert c0.get_signature_rect_pt() is None
+    assert win._sig_page_index is None
+
+    win.close()
+
+    # 4. Calligraphic stamp draws zero flourish paths below name when border is off
+    cfg = StampConfig(
+        signer_name="Jane Doe (12345678A)",
+        date_str="2026-12-17 17:00",
+        style="calligraphy",
+        font_family="calligraphy",
+        show_border=False,
+    )
+    cal_pdf = generate_stamp_pdf(240.0, 75.0, cfg)
+    with pymupdf.open(stream=cal_pdf, filetype="pdf") as sdoc:
+        spage = sdoc[0]
+        assert not any(it[0] == "c" for d in spage.get_drawings() for it in d.get("items", ()))
+        txt = spage.get_text("text")
+        assert "Jane Doe" in txt
+        assert "12345678A" in txt
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -3034,6 +3147,9 @@ def main() -> int:
 
         test_new_features_and_windows_compat(tmp_dir, p12_path, cert_der)
         print("[PASS] Incremental sig preservation, encrypted PDFs, page organizer, ink/strikeout/image, views & Windows compat")
+
+        test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir, p12_path)
+        print("[PASS] Zoom clamp anchor, Shift multi-select marquee, Supr sig preview clear & calligraphy no-flourish")
 
         sample_out = Path(tempfile.gettempdir()) / "pdf_signer_test_output.pdf"
         sample_out.write_bytes(signed_twice.read_bytes())

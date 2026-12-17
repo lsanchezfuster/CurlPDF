@@ -243,6 +243,11 @@ class PdfPageCanvas(QWidget):
         self._pending_image_bytes: bytes = b""
         self._pending_image_aspect: float = 1.5
         self._selected_item_id: Optional[str] = None
+        self._selected_item_ids: set[str] = set()
+        self._marquee_start_pt: Optional[QPointF] = None
+        self._marquee_cur_pt: Optional[QPointF] = None
+        self._marquee_base_ids: set[str] = set()
+        self._multi_drag_orig: dict[str, tuple] = {}
         self._hovered_comment_id: Optional[str] = None
         self._hovered_markup_id: Optional[str] = None
         self._form_fields: list[FormFieldInfo] = []
@@ -638,99 +643,132 @@ class PdfPageCanvas(QWidget):
                 return
         self.formTabRequested.emit(self._page_index, direction)
 
+    def _find_any_item(self, item_id: str) -> Optional[object]:
+        return (
+            self._find_overlay(item_id)
+            or self._find_markup(item_id)
+            or self._find_shape(item_id)
+            or self._find_ink(item_id)
+            or self._find_image(item_id)
+            or self._find_comment(item_id)
+        )
+
+    def _set_single_selected_id(self, item_id: Optional[str]) -> None:
+        self._selected_item_id = item_id
+        self._selected_item_ids = {item_id} if item_id else set()
+
+    def _all_selectable_items(self) -> list[object]:
+        items: list[object] = []
+        items.extend(self._overlays)
+        items.extend(self._shapes)
+        items.extend(self._inks)
+        items.extend(self._images)
+        items.extend(self._comments)
+        items.extend(self._markups)
+        return items
+
+    def _item_bbox_pt(self, obj: object) -> Optional[QRectF]:
+        if isinstance(obj, TextOverlay):
+            return self._overlay_rect_pt(obj)
+        if isinstance(obj, ShapeAnnotation):
+            return self._shape_rect_pt(obj)
+        if isinstance(obj, InkAnnotation):
+            return self._ink_rect_pt(obj)
+        if isinstance(obj, ImageAnnotation):
+            return self._image_rect_pt(obj)
+        if isinstance(obj, CommentAnnotation):
+            return self._comment_rect_pt(obj)
+        if isinstance(obj, MarkupAnnotation):
+            return self._markup_rect_pt(obj)
+        return None
+
+    def _hit_test_top_item(self, pos_pt: QPointF) -> Optional[object]:
+        return (
+            self._hit_test_overlay(pos_pt)
+            or self._hit_test_comment(pos_pt)
+            or self._hit_test_shape(pos_pt)
+            or self._hit_test_ink(pos_pt)
+            or self._hit_test_image(pos_pt)
+            or self._hit_test_markup(pos_pt)
+        )
+
+    def _items_in_rect_pt(self, rect_pt: QRectF) -> list[object]:
+        norm = rect_pt.normalized()
+        matched: list[object] = []
+        for obj in self._all_selectable_items():
+            bbox = self._item_bbox_pt(obj)
+            if bbox is not None and norm.intersects(bbox):
+                matched.append(obj)
+        return matched
+
     def select_item(self, item_id: Optional[str]) -> None:
         """Select a page annotation by ID (or clear selection with None)."""
-        self._selected_item_id = item_id
-        found: object = None
-        if item_id:
-            found = (
-                self._find_overlay(item_id)
-                or self._find_markup(item_id)
-                or self._find_shape(item_id)
-                or self._find_ink(item_id)
-                or self._find_image(item_id)
-                or self._find_comment(item_id)
-            )
+        self._set_single_selected_id(item_id)
+        found: object = self._find_any_item(item_id) if item_id else None
         self.selectionChanged.emit(found)
         self.update()
 
     def delete_selected_item(self) -> bool:
-        """Remove the currently selected overlay, markup, shape, or comment."""
-        if not self._selected_item_id:
+        """Remove all currently selected overlays, markups, shapes, inks, images, or comments."""
+        target_ids = set(self._selected_item_ids)
+        if self._selected_item_id:
+            target_ids.add(self._selected_item_id)
+        if not target_ids:
             return False
 
-        before_ov = len(self._overlays)
-        self._overlays[:] = [
-            ov for ov in self._overlays if ov.id != self._selected_item_id
-        ]
-        if len(self._overlays) < before_ov:
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
-            self.overlaysChanged.emit()
-            self.update()
-            return True
+        deleted = False
 
-        mk_sel = self._find_markup(self._selected_item_id)
-        if mk_sel is not None:
-            if self.is_markup_readonly(mk_sel):
-                return False
-            self._markups[:] = [
-                mk for mk in self._markups if mk.id != self._selected_item_id
-            ]
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
+        before_ov = len(self._overlays)
+        self._overlays[:] = [ov for ov in self._overlays if ov.id not in target_ids]
+        if len(self._overlays) < before_ov:
+            deleted = True
+            self.overlaysChanged.emit()
+
+        before_mk = len(self._markups)
+        self._markups[:] = [
+            mk
+            for mk in self._markups
+            if mk.id not in target_ids or self.is_markup_readonly(mk)
+        ]
+        if len(self._markups) < before_mk:
+            deleted = True
             self.markupsChanged.emit()
-            self.update()
-            return True
 
         before_sh = len(self._shapes)
-        self._shapes[:] = [
-            sh for sh in self._shapes if sh.id != self._selected_item_id
-        ]
+        self._shapes[:] = [sh for sh in self._shapes if sh.id not in target_ids]
         if len(self._shapes) < before_sh:
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
+            deleted = True
             self.shapesChanged.emit()
-            self.update()
-            return True
 
         before_ink = len(self._inks)
-        self._inks[:] = [
-            ik for ik in self._inks if ik.id != self._selected_item_id
-        ]
+        self._inks[:] = [ik for ik in self._inks if ik.id not in target_ids]
         if len(self._inks) < before_ink:
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
+            deleted = True
             self.inksChanged.emit()
-            self.update()
-            return True
 
-        before_img = len(self._images)
-        self._images[:] = [
-            im for im in self._images if im.id != self._selected_item_id
-        ]
-        if len(self._images) < before_img:
-            self._image_pixmap_cache.pop(self._selected_item_id, None)
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
+        removed_imgs = [im.id for im in self._images if im.id in target_ids]
+        if removed_imgs:
+            self._images[:] = [im for im in self._images if im.id not in target_ids]
+            for img_id in removed_imgs:
+                self._image_pixmap_cache.pop(img_id, None)
+            deleted = True
             self.imagesChanged.emit()
-            self.update()
-            return True
 
-        cm_sel = self._find_comment(self._selected_item_id)
-        if cm_sel is not None:
-            if self.is_comment_readonly(cm_sel):
-                return False
-            self._comments[:] = [
-                cm for cm in self._comments if cm.id != self._selected_item_id
-            ]
-            self._selected_item_id = None
-            self.selectionChanged.emit(None)
+        before_cm = len(self._comments)
+        self._comments[:] = [
+            cm
+            for cm in self._comments
+            if cm.id not in target_ids or self.is_comment_readonly(cm)
+        ]
+        if len(self._comments) < before_cm:
+            deleted = True
             self.commentsChanged.emit()
-            self.update()
-            return True
 
-        return False
+        if deleted:
+            self._set_single_selected_id(None)
+            self.selectionChanged.emit(None)
+            self.update()
+        return deleted
 
     def delete_selected_overlay(self) -> bool:
         """Backward-compatible alias for delete_selected_item."""
@@ -739,7 +777,7 @@ class PdfPageCanvas(QWidget):
     def add_overlay(self, overlay: TextOverlay) -> None:
         """Programmatically append a TextOverlay to the active page and select it."""
         self._overlays.append(overlay)
-        self._selected_item_id = overlay.id
+        self._set_single_selected_id(overlay.id)
         self.selectionChanged.emit(overlay)
         self.overlaysChanged.emit()
         self.update()
@@ -747,7 +785,7 @@ class PdfPageCanvas(QWidget):
     def add_markup(self, markup: MarkupAnnotation) -> None:
         """Programmatically append a MarkupAnnotation to the active page and select it."""
         self._markups.append(markup)
-        self._selected_item_id = markup.id
+        self._set_single_selected_id(markup.id)
         self.selectionChanged.emit(markup)
         self.markupsChanged.emit()
         self.update()
@@ -755,7 +793,7 @@ class PdfPageCanvas(QWidget):
     def add_shape(self, shape: ShapeAnnotation) -> None:
         """Programmatically append a ShapeAnnotation to the active page and select it."""
         self._shapes.append(shape)
-        self._selected_item_id = shape.id
+        self._set_single_selected_id(shape.id)
         self.selectionChanged.emit(shape)
         self.shapesChanged.emit()
         self.update()
@@ -763,7 +801,7 @@ class PdfPageCanvas(QWidget):
     def add_ink(self, ink: InkAnnotation) -> None:
         """Programmatically append an InkAnnotation to the active page and select it."""
         self._inks.append(ink)
-        self._selected_item_id = ink.id
+        self._set_single_selected_id(ink.id)
         self.selectionChanged.emit(ink)
         self.inksChanged.emit()
         self.update()
@@ -771,7 +809,7 @@ class PdfPageCanvas(QWidget):
     def add_image(self, image: ImageAnnotation) -> None:
         """Programmatically append an ImageAnnotation to the active page and select it."""
         self._images.append(image)
-        self._selected_item_id = image.id
+        self._set_single_selected_id(image.id)
         self.selectionChanged.emit(image)
         self.imagesChanged.emit()
         self.update()
@@ -779,7 +817,7 @@ class PdfPageCanvas(QWidget):
     def add_comment(self, comment: CommentAnnotation) -> None:
         """Programmatically append a CommentAnnotation to the active page and select it."""
         self._comments.append(comment)
-        self._selected_item_id = comment.id
+        self._set_single_selected_id(comment.id)
         self.selectionChanged.emit(comment)
         self.commentsChanged.emit()
         self.update()
@@ -792,7 +830,7 @@ class PdfPageCanvas(QWidget):
         self._close_inline_editor()
         self._text_selection_rects = []
         self._text_selection_str = ""
-        self._selected_item_id = cm.id
+        self._set_single_selected_id(cm.id)
         self.selectionChanged.emit(cm)
         self.update()
         return cm
@@ -811,7 +849,7 @@ class PdfPageCanvas(QWidget):
         self._close_inline_editor()
         self._text_selection_rects = []
         self._text_selection_str = ""
-        self._selected_item_id = mk.id
+        self._set_single_selected_id(mk.id)
         self.selectionChanged.emit(mk)
         self.update()
         return mk
@@ -852,7 +890,11 @@ class PdfPageCanvas(QWidget):
         self._close_inline_editor()
         self._page = page
         self._page_index = page_index
-        self._selected_item_id = None
+        self._set_single_selected_id(None)
+        self._marquee_start_pt = None
+        self._marquee_cur_pt = None
+        self._marquee_base_ids.clear()
+        self._multi_drag_orig.clear()
         self._page_words = None
         self._page_links = None
         self._text_selection_rects = []
@@ -1492,11 +1534,14 @@ class PdfPageCanvas(QWidget):
             if event.matches(QKeySequence.StandardKey.Copy) and self._text_selection_str:
                 QApplication.clipboard().setText(self._text_selection_str)
                 return
-            if (
-                event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
-                and self.delete_selected_item()
-            ):
-                return
+            if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                if self.delete_selected_item():
+                    event.accept()
+                    return
+                if self._sig_rect_pt is not None:
+                    self.set_signature_rect_pt(None)
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
     def _build_context_menu(self) -> QMenu:
@@ -1963,6 +2008,46 @@ class PdfPageCanvas(QWidget):
         sy = 1.0 if dy >= 0 else -1.0
         return QPointF(start.x() + sx * side, start.y() + sy * side)
 
+    def _begin_multi_move(self, pos_pt: QPointF) -> None:
+        self._multi_drag_orig.clear()
+        for item_id in self._selected_item_ids:
+            ov = self._find_overlay(item_id)
+            if ov is not None:
+                self._multi_drag_orig[item_id] = ("overlay", ov.x_pt, ov.y_pt)
+                continue
+            cm = self._find_comment(item_id)
+            if cm is not None and not self.is_comment_readonly(cm):
+                self._multi_drag_orig[item_id] = ("comment", cm.x_pt, cm.y_pt)
+                continue
+            sh = self._find_shape(item_id)
+            if sh is not None:
+                self._multi_drag_orig[item_id] = (
+                    "shape",
+                    sh.x0_pt,
+                    sh.y0_pt,
+                    sh.x1_pt,
+                    sh.y1_pt,
+                )
+                continue
+            ik = self._find_ink(item_id)
+            if ik is not None:
+                self._multi_drag_orig[item_id] = (
+                    "ink",
+                    [[(px, py) for px, py in st] for st in ik.strokes],
+                )
+                continue
+            im = self._find_image(item_id)
+            if im is not None:
+                self._multi_drag_orig[item_id] = (
+                    "image",
+                    im.x0_pt,
+                    im.y0_pt,
+                    im.x1_pt,
+                    im.y1_pt,
+                )
+        self._drag_start_pt = pos_pt
+        self._drag_mode = "move_multi"
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._page is None or event.button() != Qt.MouseButton.LeftButton:
             return
@@ -1976,11 +2061,35 @@ class PdfPageCanvas(QWidget):
         )
 
         # Default "select" mode (Adobe-style pointer):
+        # 0. Shift + Click/Drag -> marquee selection rectangle / toggle multi-selection
         # 1. AcroForm field -> edit inline
-        # 2. Existing overlay -> select / drag
+        # 2. Existing overlay -> select / drag (or collective move_multi when multiple selected)
         # 3. Existing markup -> select
         # 4. Drag over PDF text -> select text for Ctrl+C; click empty -> clear selection
         if self._mode == "select":
+            shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if shift_held:
+                self._close_inline_editor()
+                self._text_selection_rects = []
+                self._text_selection_str = ""
+                self._marquee_base_ids = set(self._selected_item_ids)
+                self._marquee_start_pt = pos_pt
+                self._marquee_cur_pt = pos_pt
+                self._drag_start_pt = pos_pt
+                self._drag_mode = "marquee_select"
+                self.update()
+                return
+
+            if len(self._selected_item_ids) > 1:
+                hit_multi = self._hit_test_top_item(pos_pt)
+                if hit_multi is not None and hit_multi.id in self._selected_item_ids:  # type: ignore[attr-defined]
+                    self._close_inline_editor()
+                    self._text_selection_rects = []
+                    self._text_selection_str = ""
+                    self._begin_multi_move(pos_pt)
+                    self.update()
+                    return
+
             sf = self._hit_test_sig_field(pos_pt)
             if sf is not None:
                 self._close_inline_editor()
@@ -2002,7 +2111,7 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = ov.id
+                self._set_single_selected_id(ov.id)
                 self.selectionChanged.emit(ov)
                 self._drag_mode = "move_overlay"
                 self._drag_start_pt = pos_pt
@@ -2015,7 +2124,7 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = cm.id
+                self._set_single_selected_id(cm.id)
                 self.selectionChanged.emit(cm)
                 if not self.is_comment_readonly(cm):
                     self._drag_mode = "move_comment"
@@ -2029,7 +2138,7 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = sh.id
+                self._set_single_selected_id(sh.id)
                 self.selectionChanged.emit(sh)
                 self._drag_mode = "move_shape"
                 self._drag_start_pt = pos_pt
@@ -2042,7 +2151,7 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = ik.id
+                self._set_single_selected_id(ik.id)
                 self.selectionChanged.emit(ik)
                 self._drag_mode = "move_ink"
                 self._drag_start_pt = pos_pt
@@ -2079,7 +2188,7 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = im.id
+                self._set_single_selected_id(im.id)
                 self.selectionChanged.emit(im)
                 h_name = self._hit_test_image_handle(im, pos_px)
                 self._drag_start_pt = pos_pt
@@ -2094,13 +2203,13 @@ class PdfPageCanvas(QWidget):
                 self._close_inline_editor()
                 self._text_selection_rects = []
                 self._text_selection_str = ""
-                self._selected_item_id = mk.id
+                self._set_single_selected_id(mk.id)
                 self.selectionChanged.emit(mk)
                 self.update()
                 return
 
             self._close_inline_editor()
-            self._selected_item_id = None
+            self._set_single_selected_id(None)
             self.selectionChanged.emit(None)
             self._text_selection_rects = []
             self._text_selection_str = ""
@@ -2436,7 +2545,64 @@ class PdfPageCanvas(QWidget):
 
         assert self._drag_start_pt is not None
 
-        if self._drag_mode == "select_text":
+        if self._drag_mode == "marquee_select":
+            self._marquee_cur_pt = pos_pt
+            if self._marquee_start_pt is not None:
+                mrect = QRectF(self._marquee_start_pt, pos_pt).normalized()
+                matched = self._items_in_rect_pt(mrect)
+                self._selected_item_ids = set(self._marquee_base_ids) | {
+                    obj.id for obj in matched  # type: ignore[attr-defined]
+                }
+                self._selected_item_id = (
+                    matched[0].id  # type: ignore[attr-defined]
+                    if matched
+                    else next(iter(self._selected_item_ids), None)
+                )
+        elif self._drag_mode == "move_multi" and self._multi_drag_orig:
+            dx = pos_pt.x() - self._drag_start_pt.x()
+            dy = pos_pt.y() - self._drag_start_pt.y()
+            for item_id, orig in self._multi_drag_orig.items():
+                kind = orig[0]
+                if kind == "overlay":
+                    ov = self._find_overlay(item_id)
+                    if ov is not None:
+                        ov.x_pt = max(0.0, min(orig[1] + dx, self._page_w_pt - 8.0))
+                        ov.y_pt = max(0.0, min(orig[2] + dy, self._page_h_pt - 8.0))
+                elif kind == "comment":
+                    cm = self._find_comment(item_id)
+                    if cm is not None:
+                        cm.x_pt = max(0.0, min(orig[1] + dx, self._page_w_pt - 18.0))
+                        cm.y_pt = max(0.0, min(orig[2] + dy, self._page_h_pt - 18.0))
+                elif kind == "shape":
+                    sh = self._find_shape(item_id)
+                    if sh is not None:
+                        sh.x0_pt = max(0.0, min(orig[1] + dx, self._page_w_pt))
+                        sh.y0_pt = max(0.0, min(orig[2] + dy, self._page_h_pt))
+                        sh.x1_pt = max(0.0, min(orig[3] + dx, self._page_w_pt))
+                        sh.y1_pt = max(0.0, min(orig[4] + dy, self._page_h_pt))
+                elif kind == "ink":
+                    ik = self._find_ink(item_id)
+                    if ik is not None:
+                        ik.strokes = [
+                            [
+                                (
+                                    max(0.0, min(px + dx, self._page_w_pt)),
+                                    max(0.0, min(py + dy, self._page_h_pt)),
+                                )
+                                for px, py in st
+                            ]
+                            for st in orig[1]
+                        ]
+                elif kind == "image":
+                    im = self._find_image(item_id)
+                    if im is not None:
+                        ox0, oy0, ox1, oy1 = orig[1], orig[2], orig[3], orig[4]
+                        w = max(12.0, abs(ox1 - ox0))
+                        h = max(12.0, abs(oy1 - oy0))
+                        nx0 = max(0.0, min(min(ox0, ox1) + dx, self._page_w_pt - w))
+                        ny0 = max(0.0, min(min(oy0, oy1) + dy, self._page_h_pt - h))
+                        im.x0_pt, im.y0_pt, im.x1_pt, im.y1_pt = nx0, ny0, nx0 + w, ny0 + h
+        elif self._drag_mode == "select_text":
             self._drag_cur_pt = pos_pt
             dx = abs(pos_pt.x() - self._drag_start_pt.x())
             dy = abs(pos_pt.y() - self._drag_start_pt.y())
@@ -2554,6 +2720,64 @@ class PdfPageCanvas(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._drag_mode is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        if self._drag_mode == "marquee_select":
+            start = self._marquee_start_pt or self._drag_start_pt
+            end = self._marquee_cur_pt or start
+            self._drag_mode = None
+            self._drag_start_pt = None
+            self._drag_cur_pt = None
+            self._marquee_start_pt = None
+            self._marquee_cur_pt = None
+            if start is not None and end is not None:
+                if abs(end.x() - start.x()) < 4.0 and abs(end.y() - start.y()) < 4.0:
+                    new_ids = set(self._marquee_base_ids)
+                    hit = self._hit_test_top_item(end)
+                    if hit is not None:
+                        hid = hit.id  # type: ignore[attr-defined]
+                        if hid in new_ids:
+                            new_ids.remove(hid)
+                        else:
+                            new_ids.add(hid)
+                    self._selected_item_ids = new_ids
+                    self._selected_item_id = next(iter(new_ids), None)
+                else:
+                    matched = self._items_in_rect_pt(QRectF(start, end).normalized())
+                    self._selected_item_ids = set(self._marquee_base_ids) | {
+                        obj.id for obj in matched  # type: ignore[attr-defined]
+                    }
+                    self._selected_item_id = (
+                        matched[0].id  # type: ignore[attr-defined]
+                        if matched
+                        else next(iter(self._selected_item_ids), None)
+                    )
+            self._marquee_base_ids.clear()
+            primary = (
+                self._find_any_item(self._selected_item_id)
+                if self._selected_item_id
+                else None
+            )
+            self.selectionChanged.emit(primary)
+            self.update()
+            return
+
+        if self._drag_mode == "move_multi":
+            moved_kinds = {orig[0] for orig in self._multi_drag_orig.values()}
+            self._drag_mode = None
+            self._drag_start_pt = None
+            self._multi_drag_orig.clear()
+            if "overlay" in moved_kinds:
+                self.overlaysChanged.emit()
+            if "comment" in moved_kinds:
+                self.commentsChanged.emit()
+            if "shape" in moved_kinds:
+                self.shapesChanged.emit()
+            if "ink" in moved_kinds:
+                self.inksChanged.emit()
+            if "image" in moved_kinds:
+                self.imagesChanged.emit()
+            self.update()
             return
 
         if self._drag_mode == "select_text":
@@ -2948,7 +3172,7 @@ class PdfPageCanvas(QWidget):
                     painter.setBrush(QColor("#16a34a"))
                     painter.drawEllipse(dot_rect)
 
-            if mk.id == self._selected_item_id:
+            if mk.id == self._selected_item_id or mk.id in self._selected_item_ids:
                 box_px = self._rect_pt_to_px(self._markup_rect_pt(mk))
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3093,7 +3317,7 @@ class PdfPageCanvas(QWidget):
                     QPointF(x + s * 0.18, y + s * 0.82),
                 )
 
-            if ov.id == self._selected_item_id:
+            if ov.id == self._selected_item_id or ov.id in self._selected_item_ids:
                 box_px = self._rect_pt_to_px(self._overlay_rect_pt(ov))
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3111,7 +3335,7 @@ class PdfPageCanvas(QWidget):
                 sh.color_rgb,
                 sh.line_width,
             )
-            if sh.id == self._selected_item_id:
+            if sh.id == self._selected_item_id or sh.id in self._selected_item_ids:
                 box_px = self._rect_pt_to_px(self._shape_rect_pt(sh)).adjusted(-3, -3, 3, 3)
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3152,7 +3376,7 @@ class PdfPageCanvas(QWidget):
                     for px, py in st[1:]:
                         path.lineTo(QPointF(px * self._zoom, py * self._zoom))
                     painter.drawPath(path)
-            if ik.id == self._selected_item_id:
+            if ik.id == self._selected_item_id or ik.id in self._selected_item_ids:
                 box_px = self._rect_pt_to_px(self._ink_rect_pt(ik)).adjusted(-3, -3, 3, 3)
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3187,15 +3411,16 @@ class PdfPageCanvas(QWidget):
             box_px = self._rect_pt_to_px(self._image_rect_pt(im))
             if qpix is not None:
                 painter.drawPixmap(box_px.toRect(), qpix)
-            if im.id == self._selected_item_id:
+            if im.id == self._selected_item_id or im.id in self._selected_item_ids:
                 painter.setPen(QPen(QColor(16, 185, 129), 1.4, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(box_px)
-                for h_name, h_rect in self._image_handle_rects_px(box_px).items():
-                    is_corner = len(h_name) == 2
-                    painter.setPen(QPen(QColor(16, 185, 129), 1.3))
-                    painter.setBrush(QColor("#ffffff") if is_corner else QColor(16, 185, 129))
-                    painter.drawRect(h_rect)
+                if len(self._selected_item_ids) <= 1:
+                    for h_name, h_rect in self._image_handle_rects_px(box_px).items():
+                        is_corner = len(h_name) == 2
+                        painter.setPen(QPen(QColor(16, 185, 129), 1.3))
+                        painter.setBrush(QColor("#ffffff") if is_corner else QColor(16, 185, 129))
+                        painter.drawRect(h_rect)
 
         if (
             self._drag_mode == "draw_image"
@@ -3262,7 +3487,7 @@ class PdfPageCanvas(QWidget):
                     QPointF(badge_rect.left() + badge_s * 0.78, badge_rect.top() + badge_s * 0.28),
                 )
 
-            if cm.id == self._selected_item_id:
+            if cm.id == self._selected_item_id or cm.id in self._selected_item_ids:
                 box_px = c_rect.adjusted(-3, -3, 3, 3)
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3397,6 +3622,19 @@ class PdfPageCanvas(QWidget):
                 painter.setPen(QPen(QColor(255, 255, 255), 1.2))
                 painter.setBrush(QColor(37, 99, 235))
                 painter.drawRect(handle)
+
+        # Draw Shift+Click/Drag marquee selection rectangle
+        if (
+            self._drag_mode == "marquee_select"
+            and self._marquee_start_pt is not None
+            and self._marquee_cur_pt is not None
+        ):
+            mrect_px = self._rect_pt_to_px(
+                QRectF(self._marquee_start_pt, self._marquee_cur_pt).normalized()
+            )
+            painter.setPen(QPen(QColor(37, 99, 235), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(59, 130, 246, 38))
+            painter.drawRect(mrect_px)
 
         # Subtle page frame border
         painter.setPen(QPen(QColor(175, 184, 198), 1.0))

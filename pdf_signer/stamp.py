@@ -1145,8 +1145,7 @@ def _generate_calligraphy_stamp_pdf(
             return
 
         id_reserved_h = min(13.0, max(7.0, bh * 0.22)) if (id_part and bh >= 24.0) else 0.0
-        flourish_h = max(3.0, min(9.0, (bh - id_reserved_h) * 0.20))
-        name_max_h = max(6.0, bh - flourish_h - id_reserved_h)
+        name_max_h = max(6.0, bh - id_reserved_h)
         is_baroque = config.font_family == "calligraphy_baroque"
         line_fac = 1.22 if is_baroque else 1.15
         fit = _fit_pymupdf_entries(
@@ -1162,12 +1161,10 @@ def _generate_calligraphy_stamp_pdf(
             return
         sz, lines, _tot_h = fit
         line_h = sz * line_fac
-        total_block_h = len(lines) * line_h + flourish_h * 0.8 + id_reserved_h
+        total_block_h = len(lines) * line_h + id_reserved_h
         start_y = by + max(0.0, (bh - total_block_h) * 0.5) + sz * 0.82
-        max_line_w = 0.0
         for idx, line in enumerate(lines):
             lw_pt = cal_font.text_length(line, fontsize=sz)
-            max_line_w = max(max_line_w, lw_pt)
             lx = text_x + max(0.0, (text_w - lw_pt) * 0.5)
             ly = start_y + idx * line_h
             kwargs: dict[str, object] = {
@@ -1178,11 +1175,6 @@ def _generate_calligraphy_stamp_pdf(
             if cal_path:
                 kwargs["fontfile"] = cal_path
             page.insert_text(pymupdf.Point(lx, ly), line, **kwargs)  # type: ignore[arg-type]
-
-        fl_w = max(min(text_w * 0.88, max_line_w * 1.06), min(text_w, 24.0))
-        fl_x0 = text_x + max(0.0, (text_w - fl_w) * 0.5)
-        fl_base_y = start_y + (len(lines) - 1) * line_h + max(1.5, sz * 0.14)
-        _draw_ink_flourish(page, fl_x0, fl_x0 + fl_w, fl_base_y, flourish_h * 0.8, accent)
 
         if id_part and id_reserved_h > 0.0:
             id_fit = _fit_pymupdf_entries(
@@ -1196,7 +1188,7 @@ def _generate_calligraphy_stamp_pdf(
             )
             if id_fit is not None:
                 isz, ilines, _itot = id_fit
-                id_y = fl_base_y + flourish_h * 0.45 + isz * 0.92
+                id_y = start_y + (len(lines) - 1) * line_h + max(2.0, sz * 0.22) + isz * 0.92
                 id_line = ilines[0]
                 ilw = meta_font.text_length(id_line, fontsize=isz)
                 ilx = text_x + max(0.0, (text_w - ilw) * 0.5)

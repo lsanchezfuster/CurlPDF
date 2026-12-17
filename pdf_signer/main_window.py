@@ -30,6 +30,7 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QIntValidator,
+    QKeyEvent,
     QKeySequence,
     QPainter,
     QPalette,
@@ -454,7 +455,16 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._lbl_zoom)
 
         self._act_zoom_out = QAction("−", self)
-        self._act_zoom_out.setToolTip("Zoom out")
+        zoom_out_seqs: list[QKeySequence] = []
+        seen_zo: set[str] = set()
+        for ks in (QKeySequence.StandardKey.ZoomOut, "Ctrl+-"):
+            seq = QKeySequence(ks)
+            s_txt = seq.toString()
+            if s_txt and s_txt not in seen_zo:
+                seen_zo.add(s_txt)
+                zoom_out_seqs.append(seq)
+        self._act_zoom_out.setShortcuts(zoom_out_seqs)
+        self._act_zoom_out.setToolTip("Zoom out (Ctrl+-)")
         self._act_zoom_out.triggered.connect(lambda: self._adjust_zoom(-0.10))
         toolbar.addAction(self._act_zoom_out)
 
@@ -490,7 +500,16 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._combo_zoom)
 
         self._act_zoom_in = QAction("+", self)
-        self._act_zoom_in.setToolTip("Zoom in")
+        zoom_in_seqs: list[QKeySequence] = []
+        seen_zi: set[str] = set()
+        for ks in (QKeySequence.StandardKey.ZoomIn, "Ctrl++", "Ctrl+="):
+            seq = QKeySequence(ks)
+            s_txt = seq.toString()
+            if s_txt and s_txt not in seen_zi:
+                seen_zi.add(s_txt)
+                zoom_in_seqs.append(seq)
+        self._act_zoom_in.setShortcuts(zoom_in_seqs)
+        self._act_zoom_in.setToolTip("Zoom in (Ctrl++)")
         self._act_zoom_in.triggered.connect(lambda: self._adjust_zoom(+0.10))
         toolbar.addAction(self._act_zoom_in)
 
@@ -1886,6 +1905,22 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_splitter"):
             scale_key = str(self._combo_ui_scale.currentData() or "compact")
             self._apply_splitter_sizes(UI_SCALES[scale_key][1])
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Delete:
+            if (
+                0 <= self._page_index < len(self._page_canvases)
+                and self._page_canvases[self._page_index].delete_selected_item()
+            ):
+                event.accept()
+                return
+            if self._sig_page_index is not None or any(
+                c.get_signature_rect_pt() is not None for c in self._page_canvases
+            ):
+                self._clear_all_signature_boxes()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -5684,15 +5719,73 @@ class MainWindow(QMainWindow):
         old_zoom = self._zoom
         min_z = round(0.35 * DEFAULT_BASE_ZOOM, 3)
         max_z = round(5.0 * DEFAULT_BASE_ZOOM, 3)
-        self._zoom = max(min_z, min(max_z, round(new_zoom, 3)))
-        ratio = self._zoom / max(0.1, old_zoom)
-        old_scroll = self._scroll.verticalScrollBar().value()
+        target_zoom = max(min_z, min(max_z, round(new_zoom, 3)))
+        if abs(target_zoom - old_zoom) < 1e-4:
+            self._update_controls()
+            return
+
+        vbar = self._scroll.verticalScrollBar()
+        hbar = self._scroll.horizontalScrollBar()
+        vp_w = float(max(1, self._scroll.viewport().width()))
+        vp_h = float(max(1, self._scroll.viewport().height()))
+        center_y = vbar.value() + vp_h * 0.5
+        center_x = hbar.value() + vp_w * 0.5
+
+        anchor_idx = max(0, min(self._page_index, len(self._page_canvases) - 1))
+        best_dist = float("inf")
+        for idx, c in enumerate(self._page_canvases):
+            top = float(c.y())
+            bot = top + float(c.height())
+            if top <= center_y <= bot:
+                anchor_idx = idx
+                break
+            dist = top - center_y if center_y < top else center_y - bot
+            if dist < best_dist:
+                best_dist = dist
+                anchor_idx = idx
+
+        anchor_c = self._page_canvases[anchor_idx] if self._page_canvases else None
+        rel_y = (
+            (center_y - anchor_c.y()) / max(1.0, float(anchor_c.height()))
+            if anchor_c is not None
+            else 0.0
+        )
+        rel_x = (
+            (center_x - anchor_c.x()) / max(1.0, float(anchor_c.width()))
+            if anchor_c is not None
+            else 0.5
+        )
+
+        self._zoom = target_zoom
+        zoom_gen = getattr(self, "_zoom_gen", 0) + 1
+        self._zoom_gen = zoom_gen
 
         for c in self._page_canvases:
             c.set_zoom(self._zoom, render_now=False)
 
-        self._scroll.verticalScrollBar().setValue(round(old_scroll * ratio))
-        self._on_scroll_changed()
+        if self._pages_layout is not None:
+            self._pages_layout.activate()
+        if self._pages_container is not None:
+            self._pages_container.adjustSize()
+
+        def _restore_scroll(gen: int = zoom_gen, a_idx: int = anchor_idx) -> None:
+            if gen != getattr(self, "_zoom_gen", 0):
+                return
+            if not (0 <= a_idx < len(self._page_canvases)):
+                return
+            ac = self._page_canvases[a_idx]
+            cur_vp_w = float(max(1, self._scroll.viewport().width()))
+            cur_vp_h = float(max(1, self._scroll.viewport().height()))
+            target_vy = round(ac.y() + rel_y * ac.height() - cur_vp_h * 0.5)
+            target_hx = round(ac.x() + rel_x * ac.width() - cur_vp_w * 0.5)
+            vb = self._scroll.verticalScrollBar()
+            hb = self._scroll.horizontalScrollBar()
+            vb.setValue(max(vb.minimum(), min(vb.maximum(), target_vy)))
+            hb.setValue(max(hb.minimum(), min(hb.maximum(), target_hx)))
+            self._on_scroll_changed()
+
+        _restore_scroll()
+        QTimer.singleShot(0, _restore_scroll)
         self._update_controls()
 
     def _on_zoom_combo_committed(self) -> None:
