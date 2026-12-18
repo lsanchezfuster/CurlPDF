@@ -6,6 +6,7 @@ minimal Apple-style captions, and an enveloping zoomed-in spiral-to-logo finale.
 
 from __future__ import annotations
 
+import heapq
 import math
 import os
 import shutil
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -234,24 +236,157 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
 # ---------------------------------------------------------------------------
 # Live Offscreen In-App Capture Builder
 # ---------------------------------------------------------------------------
-def _extract_isolated_spiral_pixmap() -> QPixmap:
-    """Extract only the red inflected curl ribbon from Flat Swiss Curl without its white tile."""
+def _build_geodesic_curl_assets() -> dict[str, object]:
+    """Extract the isolated Option B curl ribbon, clean squircle tile, and 2D geodesic flow map."""
     src = ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"
     if not src.is_file():
-        return QPixmap(str(ROOT_DIR / "assets" / "curlpdf.png"))
+        fb = QPixmap(str(ROOT_DIR / "assets" / "curlpdf.png"))
+        return {"spiral_pix": fb, "full_pix": fb, "tile_pix": fb}
 
     from PIL import Image
 
     im = Image.open(src).convert("RGBA")
-    arr = np.array(im, dtype=np.float32)
-    r, g, b, orig_a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
-    # Preserve pure crimson/red regions, fade anti-aliased edge smoothly to transparent
+    if im.size != (512, 512):
+        im = im.resize((512, 512), Image.Resampling.LANCZOS)
+    orig = np.array(im, dtype=np.uint8)
+    orig_f = orig.astype(np.float32)
+    r, g, b, orig_a = orig_f[:, :, 0], orig_f[:, :, 1], orig_f[:, :, 2], orig_f[:, :, 3]
     redness = r - np.maximum(g, b)
-    alpha = np.minimum(orig_a, np.clip((redness - 18.0) / 55.0 * 255.0, 0.0, 255.0))
-    arr[:, :, 3] = alpha
-    out_im = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
-    qimg = QImage(out_im.tobytes(), out_im.width, out_im.height, QImage.Format.Format_RGBA8888)
-    return QPixmap.fromImage(qimg.copy())
+
+    # 1. Isolated crimson curl RGBA (clean anti-aliased edge, no white halo)
+    iso_alpha = np.minimum(orig_a, np.clip((redness - 18.0) / 55.0 * 255.0, 0.0, 255.0))
+    base_rgba = np.ascontiguousarray(orig.copy())
+    base_rgba[:, :, 3] = iso_alpha.astype(np.uint8)
+    q_spiral = QImage(base_rgba.data, 512, 512, 512 * 4, QImage.Format.Format_RGBA8888)
+    spiral_pix = QPixmap.fromImage(q_spiral.copy())
+
+    # 2. Clean off-white squircle tile backdrop matching exact Option B rounded corners
+    neutral_tile_mask = (redness <= 6.0) & (orig_a >= 248) & (r >= 244) & (g >= 244) & (b >= 244)
+    if np.any(neutral_tile_mask):
+        bg_rgb = np.median(orig_f[neutral_tile_mask][:, :3], axis=0).astype(np.uint8)
+    else:
+        bg_rgb = np.array([248, 248, 250], dtype=np.uint8)
+    tile_arr = np.ascontiguousarray(orig.copy())
+    yy_512, xx_512 = np.mgrid[0:512, 0:512]
+    luma_512 = 0.299 * r + 0.587 * g + 0.114 * b
+    in_curl_zone = (xx_512 >= 95) & (xx_512 <= 420) & (yy_512 >= 60) & (yy_512 <= 455)
+    replace_mask = (redness > 6.0) | (in_curl_zone & (orig_a >= 240) & (luma_512 < 242.0))
+    tile_arr[replace_mask, 0] = bg_rgb[0]
+    tile_arr[replace_mask, 1] = bg_rgb[1]
+    tile_arr[replace_mask, 2] = bg_rgb[2]
+    q_tile = QImage(tile_arr.data, 512, 512, 512 * 4, QImage.Format.Format_RGBA8888)
+    tile_pix = QPixmap.fromImage(q_tile.copy())
+
+    # 3. Compute 8-neighbor geodesic distance from upper root on crisp 256x256 ribbon core
+    sz = 256
+    im_small = im.resize((sz, sz), Image.Resampling.BILINEAR)
+    s_arr = np.array(im_small, dtype=np.float32)
+    sr, sg, sb, sa = s_arr[:, :, 0], s_arr[:, :, 1], s_arr[:, :, 2], s_arr[:, :, 3]
+    s_red = sr - np.maximum(sg, sb)
+    core = (s_red >= 50.0) & (sa >= 140.0)
+
+    cys, cxs = np.where(core)
+    y_min = int(cys.min())
+    dist = np.full((sz, sz), np.inf, dtype=np.float32)
+    pq: list[tuple[float, int, int]] = []
+    seed_mask = core & (np.arange(sz)[:, None] <= y_min + 2)
+    sys_seed, sxs_seed = np.where(seed_mask)
+    for sy, sx in zip(sys_seed, sxs_seed):
+        dist[sy, sx] = 0.0
+        heapq.heappush(pq, (0.0, int(sy), int(sx)))
+
+    nbrs = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, 1.41421356),
+        (-1, 1, 1.41421356),
+        (1, -1, 1.41421356),
+        (1, 1, 1.41421356),
+    ]
+    while pq:
+        d, y, x = heapq.heappop(pq)
+        if d > dist[y, x]:
+            continue
+        for dy, dx, w in nbrs:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < sz and 0 <= nx < sz and core[ny, nx]:
+                nd = d + w
+                if nd < dist[ny, nx]:
+                    dist[ny, nx] = nd
+                    heapq.heappush(pq, (nd, ny, nx))
+
+    reached = np.isfinite(dist)
+    max_dist = float(dist[reached].max()) if np.any(reached) else 1.0
+    s_norm_256 = np.where(reached, np.clip(dist / max_dist, 0.0, 1.0), np.nan).astype(np.float32)
+
+    # Sample smoothed centerline frontier points [0..100] in normalized [-0.5, +0.5] coordinates
+    raw_pts: list[tuple[float, float]] = []
+    yy_256, xx_256 = np.mgrid[0:sz, 0:sz]
+    for k in range(101):
+        q = k / 100.0
+        band = reached & (np.abs(s_norm_256 - q) <= 0.032)
+        if not np.any(band):
+            idx = int(np.argmin(np.where(reached, np.abs(s_norm_256 - q), 1e9)))
+            py, px = divmod(idx, sz)
+        else:
+            py = float(yy_256[band].mean())
+            px = float(xx_256[band].mean())
+        raw_pts.append(((px + 0.5) / sz - 0.5, (py + 0.5) / sz - 0.5))
+
+    frontier_pts = list(raw_pts)
+    for _ in range(3):
+        sm = [frontier_pts[0]]
+        for k in range(1, len(frontier_pts) - 1):
+            sm.append(
+                (
+                    0.25 * frontier_pts[k - 1][0] + 0.5 * frontier_pts[k][0] + 0.25 * frontier_pts[k + 1][0],
+                    0.25 * frontier_pts[k - 1][1] + 0.5 * frontier_pts[k][1] + 0.25 * frontier_pts[k + 1][1],
+                )
+            )
+        sm.append(frontier_pts[-1])
+        frontier_pts = sm
+
+    # Propagate nearest core geodesic value outward to anti-aliased edge pixels
+    q_bfs: deque[tuple[int, int, int]] = deque()
+    ry, rx = np.where(reached)
+    for y, x in zip(ry, rx):
+        q_bfs.append((int(y), int(x), 0))
+    while q_bfs:
+        y, x, depth = q_bfs.popleft()
+        if depth >= 14:
+            continue
+        val = s_norm_256[y, x]
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < sz and 0 <= nx < sz and np.isnan(s_norm_256[ny, nx]):
+                s_norm_256[ny, nx] = val
+                q_bfs.append((ny, nx, depth + 1))
+    s_norm_256 = np.where(np.isnan(s_norm_256), 1.0, s_norm_256).astype(np.float32)
+    s_map = np.array(
+        Image.fromarray(s_norm_256, mode="F").resize((512, 512), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    print(
+        f"  Geodesic curl ready: max_dist={max_dist:.1f}, "
+        f"root=({frontier_pts[0][0]:.3f},{frontier_pts[0][1]:.3f}), "
+        f"tip=({frontier_pts[-1][0]:.3f},{frontier_pts[-1][1]:.3f})"
+    )
+
+    return {
+        "spiral_pix": spiral_pix,
+        "full_pix": QPixmap(str(src)),
+        "tile_pix": tile_pix,
+        "base_rgba": base_rgba,
+        "s_map": s_map,
+        "frontier_pts": frontier_pts,
+    }
+
+
+def _extract_isolated_spiral_pixmap() -> QPixmap:
+    """Extract only the red inflected curl ribbon from Flat Swiss Curl without its white tile."""
+    return _build_geodesic_curl_assets()["spiral_pix"]  # type: ignore[return-value]
 
 
 def capture_live_app_sequences(vertical: bool) -> dict[str, object]:
@@ -603,8 +738,31 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
     vertical = height > width
     seq = capture_live_app_sequences(vertical)
 
-    spiral_pix = _extract_isolated_spiral_pixmap()
-    full_logo_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"))
+    curl_assets = _build_geodesic_curl_assets()
+    spiral_pix: QPixmap = curl_assets["spiral_pix"]  # type: ignore[assignment]
+    full_logo_pix: QPixmap = curl_assets["full_pix"]  # type: ignore[assignment]
+    tile_pix: QPixmap = curl_assets["tile_pix"]  # type: ignore[assignment]
+    base_rgba: np.ndarray = curl_assets["base_rgba"]  # type: ignore[assignment]
+    s_map: np.ndarray = curl_assets["s_map"]  # type: ignore[assignment]
+    frontier_pts: list[tuple[float, float]] = curl_assets["frontier_pts"]  # type: ignore[assignment]
+    base_alpha_u8 = base_rgba[:, :, 3].copy()
+    base_alpha_f = base_alpha_u8.astype(np.float32)
+    cur_rgba = np.ascontiguousarray(base_rgba.copy())
+
+    def sample_frontier(s: float) -> tuple[float, float, float, float]:
+        s_clamped = clamp01(s)
+        fidx = s_clamped * (len(frontier_pts) - 1)
+        i0 = min(len(frontier_pts) - 2, max(0, int(fidx)))
+        frac = fidx - i0
+        x = lerp(frontier_pts[i0][0], frontier_pts[i0 + 1][0], frac)
+        y = lerp(frontier_pts[i0][1], frontier_pts[i0 + 1][1], frac)
+        i_a = max(0, i0 - 2)
+        i_b = min(len(frontier_pts) - 1, i0 + 3)
+        dx = frontier_pts[i_b][0] - frontier_pts[i_a][0]
+        dy = frontier_pts[i_b][1] - frontier_pts[i_a][1]
+        norm = math.hypot(dx, dy) or 1.0
+        return x, y, dx / norm, dy / norm
+
     curly_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_curly_sheet.png"))
     mascot_pix = QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_mascot.png"))
 
@@ -887,68 +1045,180 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
                     p.drawText(QRectF(ix - 130, iy_base + ico_sz * 0.5 + 18, 260, 44), Qt.AlignmentFlag.AlignCenter, lbl)
                     p.restore()
 
-        # ==================== Scene 5: 26.5 - 36.0s Enveloping Zoomed-In Spiral -> Logo ====================
+        # ==================== Scene 5: 26.35 - 36.0s Geodesic 2D Ribbon Unspooling -> Logo ====================
         if t >= 26.35:
-            a5 = clamp01((t - 26.35) / 0.45)
+            a5 = clamp01((t - 26.35) / 0.42)
+            out_fade = 1.0 - clamp01((t - 35.35) / 0.65)
+            alpha5 = a5 * out_fade
             logo_cx = cx
             logo_cy = height * (0.41 if vertical else 0.39)
             base_size = 290.0 if not vertical else 280.0
 
-            # Pull-back progress 0.0 (deep inside giant spiral) -> 1.0 (locked on logo)
-            p_zoom = clamp01((t - 26.45) / 5.55)
-            k = ease_out_cubic(p_zoom)
+            # Progress milestones aligned to 26.5s->32.0s musical riser & 32.0s impact hit
+            u_draw = clamp01((t - 26.98) / 4.42)
+            s_head = lerp(u_draw, ease_in_out_cubic(u_draw), 0.55)
+            p_cam = clamp01((t - 26.80) / 4.65)
+            k_cam = ease_in_out_cubic(p_cam)
 
-            # Scale plunges dramatically from 9.0x down to 0.72x (matching the spiral size inside the 1.0x tile)
-            scale_spiral = 9.0 ** (1.0 - k)
-            rot_deg = -300.0 * (1.0 - k)
+            cam_scale = lerp(2.15, 1.0, k_cam)
+            rot_deg = -26.0 * (1.0 - k_cam)
+            rot_rad = math.radians(rot_deg)
+            cos_r, sin_r = math.cos(rot_rad), math.sin(rot_rad)
 
-            # Sweeping enveloping crimson ribbon backdrop during zoomed-in phase
-            if p_zoom < 0.98:
-                sweep_a = a5 * (1.0 - clamp01((p_zoom - 0.72) / 0.26))
+            hit_wave = math.sin(clamp01((t - 32.0) / 0.48) * math.pi) if 32.0 <= t <= 32.48 else 0.0
+            draw_sz = base_size * cam_scale * (1.0 + 0.038 * hit_wave)
+
+            hx_n, hy_n, htx_n, hty_n = sample_frontier(s_head)
+            hrx = (hx_n * cos_r - hy_n * sin_r) * draw_sz
+            hry = (hx_n * sin_r + hy_n * cos_r) * draw_sz
+            pan_w = 0.42 * (1.0 - k_cam)
+            draw_cx = logo_cx - pan_w * hrx
+            draw_cy = logo_cy - pan_w * hry
+
+            def logo_to_screen(nx: float, ny: float) -> QPointF:
+                rx = (nx * cos_r - ny * sin_r) * draw_sz
+                ry = (nx * sin_r + ny * cos_r) * draw_sz
+                return QPointF(draw_cx + rx, draw_cy + ry)
+
+            # Beat 1 (26.35s - 27.85s): Tapered crimson vector ribbon sweeps in tangentially into the top root
+            if t <= 27.90:
+                u_lead = ease_out_cubic((t - 26.35) / 0.72)
+                u_tail = ease_in_out_cubic((t - 27.02) / 0.78)
+                if u_lead > u_tail + 0.005:
+                    rx0, ry0, rtx, rty = sample_frontier(0.0)
+                    root_pt = logo_to_screen(rx0, ry0)
+                    next_pt = logo_to_screen(*frontier_pts[5])
+                    tx = next_pt.x() - root_pt.x()
+                    ty = next_pt.y() - root_pt.y()
+                    tnorm = math.hypot(tx, ty) or 1.0
+                    tx, ty = tx / tnorm, ty / tnorm
+
+                    entry_len = min(width, height) * (0.68 if not vertical else 0.56)
+                    p0 = QPointF(root_pt.x() - tx * entry_len - 180.0, max(-60.0, root_pt.y() - entry_len * 0.78))
+                    c1 = QPointF(p0.x() + 180.0, p0.y() + entry_len * 0.25)
+                    c2 = QPointF(root_pt.x() - tx * entry_len * 0.36, root_pt.y() - ty * entry_len * 0.36)
+
+                    def cubic_pt(u: float) -> tuple[QPointF, float, float]:
+                        om = 1.0 - u
+                        bx = (om**3) * p0.x() + 3 * (om**2) * u * c1.x() + 3 * om * (u**2) * c2.x() + (u**3) * root_pt.x()
+                        by = (om**3) * p0.y() + 3 * (om**2) * u * c1.y() + 3 * om * (u**2) * c2.y() + (u**3) * root_pt.y()
+                        dx_u = 3 * (om**2) * (c1.x() - p0.x()) + 6 * om * u * (c2.x() - c1.x()) + 3 * (u**2) * (root_pt.x() - c2.x())
+                        dy_u = 3 * (om**2) * (c1.y() - p0.y()) + 6 * om * u * (c2.y() - c1.y()) + 3 * (u**2) * (root_pt.y() - c2.y())
+                        dn = math.hypot(dx_u, dy_u) or 1.0
+                        return QPointF(bx, by), -dy_u / dn, dx_u / dn
+
+                    n_seg = 48
+                    left_pts: list[QPointF] = []
+                    right_pts: list[QPointF] = []
+                    half_w_end = base_size * cam_scale * 0.056
+                    for i_s in range(n_seg + 1):
+                        u_s = lerp(u_tail, u_lead, i_s / n_seg)
+                        pt_s, nmx, nmy = cubic_pt(u_s)
+                        frac_s = i_s / n_seg
+                        # Taper from sharp point at tail smoothly into exact root width at u=1
+                        hw = half_w_end * (0.12 + 0.88 * (frac_s**0.72)) * (u_s**0.45)
+                        left_pts.append(QPointF(pt_s.x() + nmx * hw, pt_s.y() + nmy * hw))
+                        right_pts.append(QPointF(pt_s.x() - nmx * hw, pt_s.y() - nmy * hw))
+
+                    rib_path = QPainterPath()
+                    rib_path.moveTo(left_pts[0])
+                    for pt_l in left_pts[1:]:
+                        rib_path.lineTo(pt_l)
+                    for pt_r in reversed(right_pts):
+                        rib_path.lineTo(pt_r)
+                    rib_path.closeSubpath()
+
+                    rib_grad = QLinearGradient(left_pts[0], left_pts[-1])
+                    rib_grad.setColorAt(0.0, QColor(153, 27, 27))
+                    rib_grad.setColorAt(0.55, QColor(220, 38, 38))
+                    rib_grad.setColorAt(1.0, QColor(232, 52, 46))
+
+                    p.save()
+                    p.setOpacity(alpha5 * (1.0 - clamp01((u_tail - 0.82) / 0.18)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(rib_grad)
+                    p.drawPath(rib_path)
+                    p.restore()
+
+            # Beat 3 (31.38s+): White rounded squircle tile snaps open BEHIND the already-drawn ribbon!
+            p_tile = clamp01((t - 31.38) / 0.64)
+            s_tile = ease_out_back(p_tile)
+            full_blend = clamp01((t - 32.02) / 0.30)
+
+            if p_tile > 0.005 and full_blend < 0.995:
+                tile_sz = base_size * s_tile * (1.0 + 0.038 * hit_wave)
                 p.save()
-                p.setOpacity(sweep_a * 0.55)
-                p.translate(logo_cx, logo_cy)
-                p.rotate(rot_deg * 0.65)
-                for arm in range(2):
-                    path = QPainterPath()
-                    max_r = min(width, height) * (1.25 * (1.0 - 0.78 * k))
-                    pts_arm: list[QPointF] = []
-                    for s_k in range(95):
-                        u = s_k / 94.0
-                        ang = arm * math.pi + u * 3.4 * math.pi
-                        rad = max(8.0, max_r * math.exp(-1.9 * u))
-                        pts_arm.append(QPointF(math.cos(ang) * rad, math.sin(ang) * rad))
-                    path.moveTo(pts_arm[0])
-                    for pt_s in pts_arm[1:]:
-                        path.lineTo(pt_s)
-                    pen_s = QPen(
-                        QColor(220, 38, 38) if arm == 0 else QColor(153, 27, 27),
-                        max(6.0, 48.0 * (1.0 - 0.75 * k)),
-                        Qt.PenStyle.SolidLine,
-                        Qt.PenCapStyle.RoundCap,
-                        Qt.PenJoinStyle.RoundJoin,
-                    )
-                    p.setPen(pen_s)
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawPath(path)
+                p.setOpacity(alpha5 * clamp01(p_tile / 0.28) * (1.0 - full_blend))
+                p.drawPixmap(
+                    QRectF(draw_cx - tile_sz * 0.5, draw_cy - tile_sz * 0.5, tile_sz, tile_sz),
+                    tile_pix,
+                    QRectF(0, 0, tile_pix.width(), tile_pix.height()),
+                )
                 p.restore()
 
-            # As spiral finishes pulling back (p_zoom >= 0.84), the squircle tile blooms into full official logo!
-            tile_blend = ease_out_cubic((p_zoom - 0.84) / 0.16)
-            if tile_blend < 0.99:
+            # Beat 2 (26.98s - 32.32s): Geodesic crimson ribbon dynamically unspools pixel-for-pixel along the real curl
+            if s_head > 0.002 and full_blend < 0.995:
+                if s_head >= 0.999:
+                    cur_rgba[:, :, 3] = base_alpha_u8
+                else:
+                    vis = np.clip((s_head - s_map) / 0.048, 0.0, 1.0)
+                    cur_rgba[:, :, 3] = (base_alpha_f * vis).astype(np.uint8)
+                q_frame = QImage(cur_rgba.data, 512, 512, 512 * 4, QImage.Format.Format_RGBA8888)
+
+                # Subtle trailing 2D vector accent arcs hugging the unspooling curl edge
+                if 0.04 < s_head < 0.98:
+                    arc_alpha = alpha5 * clamp01(s_head / 0.14) * (1.0 - clamp01((s_head - 0.85) / 0.13))
+                    if arc_alpha > 0.01:
+                        for offset_sign, stroke_w, col in ((1.0, 2.6, QColor(248, 113, 113)), (-1.0, 1.8, QColor(220, 38, 38))):
+                            arc_path = QPainterPath()
+                            s0 = max(0.0, s_head - 0.15)
+                            started = False
+                            for k_a in range(22):
+                                sa = lerp(s0, s_head, k_a / 21.0)
+                                ax, ay, atx, aty = sample_frontier(sa)
+                                an_x = (-aty * offset_sign) * 0.088
+                                an_y = (atx * offset_sign) * 0.088
+                                pt_a = logo_to_screen(ax + an_x, ay + an_y)
+                                if not started:
+                                    arc_path.moveTo(pt_a)
+                                    started = True
+                                else:
+                                    arc_path.lineTo(pt_a)
+                            p.save()
+                            p.setOpacity(arc_alpha * 0.55)
+                            p.setPen(QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                            p.setBrush(Qt.BrushStyle.NoBrush)
+                            p.drawPath(arc_path)
+                            p.restore()
+
                 p.save()
-                p.setOpacity(a5 * (1.0 - tile_blend))
-                p.translate(logo_cx, logo_cy)
+                p.setOpacity(alpha5 * (1.0 - full_blend))
+                p.translate(draw_cx, draw_cy)
                 p.rotate(rot_deg)
-                sz = base_size * scale_spiral
-                p.drawPixmap(QRectF(-sz * 0.5, -sz * 0.5, sz, sz), spiral_pix, QRectF(0, 0, spiral_pix.width(), spiral_pix.height()))
+                p.drawImage(QRectF(-draw_sz * 0.5, -draw_sz * 0.5, draw_sz, draw_sz), q_frame)
                 p.restore()
 
-            if tile_blend > 0.01:
+                # Moving 2D drawing-head gleam tracking the active geodesic tip
+                if s_head < 0.985:
+                    tip_pt = logo_to_screen(hx_n, hy_n)
+                    gleam_r = 46.0 * cam_scale
+                    gleam_a = int(135 * alpha5 * (1.0 - clamp01((s_head - 0.84) / 0.145)))
+                    if gleam_a > 2:
+                        rg_tip = QRadialGradient(tip_pt, gleam_r)
+                        rg_tip.setColorAt(0.0, QColor(255, 160, 145, gleam_a))
+                        rg_tip.setColorAt(0.45, QColor(220, 38, 38, gleam_a // 2))
+                        rg_tip.setColorAt(1.0, QColor(220, 38, 38, 0))
+                        p.save()
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(rg_tip)
+                        p.drawEllipse(tip_pt, gleam_r, gleam_r)
+                        p.restore()
+
+            # Locked official Option B CurlPDF logo (zero jump: blends subtle fold shadow only)
+            if full_blend > 0.005:
+                sz_f = base_size * (1.0 + 0.038 * hit_wave)
                 p.save()
-                p.setOpacity(a5 * tile_blend)
-                pop_s = 1.0 + 0.05 * math.sin(clamp01((t - 32.0) / 0.55) * math.pi) if t >= 32.0 else (0.92 + 0.08 * tile_blend)
-                sz_f = base_size * pop_s
+                p.setOpacity(alpha5 * full_blend)
                 p.drawPixmap(
                     QRectF(logo_cx - sz_f * 0.5, logo_cy - sz_f * 0.5, sz_f, sz_f),
                     full_logo_pix,
@@ -956,37 +1226,54 @@ def render_video(out_mp4: Path, wav_path: Path, width: int, height: int) -> None
                 )
                 p.restore()
 
-            # Musical impact radial pulse at t=32.0s
-            if 32.0 <= t <= 33.2:
+            # Musical impact double radial pulse at t=32.0s
+            if 32.0 <= t <= 33.25:
                 rp = clamp01((t - 32.0) / 1.15)
                 rw = min(width, height) * (0.14 + 0.40 * ease_out_cubic(rp))
-                ra = int(190 * ((1.0 - rp) ** 1.7))
+                ra = int(185 * ((1.0 - rp) ** 1.7))
                 p.save()
-                p.setPen(QPen(QColor(239, 68, 68, ra), max(1.5, 6.0 * (1.0 - rp))))
+                p.setOpacity(out_fade)
+                p.setPen(QPen(QColor(239, 68, 68, ra), max(1.5, 5.5 * (1.0 - rp))))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QPointF(logo_cx, logo_cy), rw, rw)
+                if rp > 0.08:
+                    rw2 = min(width, height) * (0.10 + 0.28 * ease_out_cubic(clamp01((rp - 0.08) / 0.92)))
+                    ra2 = int(120 * ((1.0 - rp) ** 2.0))
+                    p.setPen(QPen(QColor(248, 250, 252, ra2), max(1.0, 2.5 * (1.0 - rp))))
+                    p.drawEllipse(QPointF(logo_cx, logo_cy), rw2, rw2)
                 p.restore()
 
-            # Final crisp CurlPDF wordmark lockup
+            # Beat 4 (32.15s+): Crisp masked 2D slide-up typography & accent bar lockup
             if t >= 32.15:
-                pt = ease_out_cubic((t - 32.15) / 0.65)
-                pu = ease_out_cubic((t - 32.55) / 0.65)
-                yb = logo_cy + base_size * 0.5 + (42 if vertical else 30) + 18 * (1 - pt)
+                pt = ease_out_cubic((t - 32.15) / 0.55)
+                pbar = ease_out_cubic((t - 32.30) / 0.50)
+                pu = ease_out_cubic((t - 32.48) / 0.55)
+                yb = logo_cy + base_size * 0.5 + (42 if vertical else 30)
+
                 p.save()
-                p.setOpacity(pt)
+                p.setOpacity(pt * out_fade)
+                p.setClipRect(QRectF(0, yb - 4, width, 100))
                 p.setFont(f_brand)
                 p.setPen(QColor(248, 250, 252))
-                p.drawText(QRectF(0, yb, width, 110), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "CurlPDF")
+                p.drawText(QRectF(0, yb + 52 * (1.0 - pt), width, 104), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "CurlPDF")
                 p.restore()
 
+                bar_w = 152.0 * pbar
+                if bar_w > 2.0:
+                    p.save()
+                    p.setOpacity(pbar * out_fade)
+                    p.setPen(QPen(QColor(220, 38, 38), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawLine(QPointF(cx - bar_w * 0.5, yb + 100), QPointF(cx + bar_w * 0.5, yb + 100))
+                    p.restore()
+
                 p.save()
-                p.setOpacity(pu)
+                p.setOpacity(pu * out_fade)
                 p.setFont(f_sub)
                 p.setPen(QColor(239, 108, 108))
-                p.drawText(QRectF(0, yb + 96, width, 46), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "Free · Open Source · Cross-Platform")
+                p.drawText(QRectF(0, yb + 116 + 18 * (1.0 - pu), width, 46), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "Free · Open Source · Cross-Platform")
                 p.setFont(f_url)
                 p.setPen(QColor(176, 186, 204))
-                p.drawText(QRectF(0, yb + 142, width, 42), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "github.com/lsanchezfuster/CurlPDF")
+                p.drawText(QRectF(0, yb + 162 + 18 * (1.0 - pu), width, 42), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, "github.com/lsanchezfuster/CurlPDF")
                 p.restore()
 
         p.end()
