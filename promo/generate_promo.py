@@ -235,23 +235,19 @@ def synthesize_soundtrack(wav_path: Path, duration_s: float = DURATION_S, sr: in
 # Live Offscreen In-App Capture Builder
 # ---------------------------------------------------------------------------
 def _extract_isolated_spiral_pixmap() -> QPixmap:
-    """Extract only the red logarithmic spiral curl from Flat Swiss Curl without its white tile."""
-    src = Path(
-        "/home/lsanchezfuster/.gemini/antigravity/brain/"
-        "f5fab867-3b76-463f-ad68-f78738c9a43f/"
-        "variation_ia_swiss_flat_spiral_icon_1797525055605.jpg"
-    )
+    """Extract only the red inflected curl ribbon from Flat Swiss Curl without its white tile."""
+    src = ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"
     if not src.is_file():
-        return QPixmap(str(ROOT_DIR / "assets" / "icons" / "curlpdf_swiss_curl.png"))
+        return QPixmap(str(ROOT_DIR / "assets" / "curlpdf.png"))
 
     from PIL import Image
 
     im = Image.open(src).convert("RGBA")
     arr = np.array(im, dtype=np.float32)
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    r, g, b, orig_a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
     # Preserve pure crimson/red regions, fade anti-aliased edge smoothly to transparent
     redness = r - np.maximum(g, b)
-    alpha = np.clip((redness - 18.0) / 55.0 * 255.0, 0.0, 255.0)
+    alpha = np.minimum(orig_a, np.clip((redness - 18.0) / 55.0 * 255.0, 0.0, 255.0))
     arr[:, :, 3] = alpha
     out_im = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
     qimg = QImage(out_im.tobytes(), out_im.width, out_im.height, QImage.Format.Format_RGBA8888)
