@@ -180,6 +180,7 @@ from .theme_widgets import apply_combo_delegate
 
 DEFAULT_BASE_ZOOM: float = 1.4
 APP_DISPLAY_NAME: str = "CurlPDF"
+_NAV_PANEL_MIN_W: int = 232
 
 
 @dataclass
@@ -673,7 +674,7 @@ class MainWindow(QMainWindow):
 
         self._nav_panel = QFrame()
         self._nav_panel.setObjectName("NavPanel")
-        self._nav_panel.setMinimumWidth(150)
+        self._nav_panel.setMinimumWidth(_NAV_PANEL_MIN_W)
         self._nav_panel.setMaximumWidth(420)
         self._nav_panel.setVisible(False)
         nav_layout = QVBoxLayout(self._nav_panel)
@@ -2368,8 +2369,8 @@ class MainWindow(QMainWindow):
                 f"QListWidget#CommentNavList::item:selected {{ background-color: {tab_sel_bg}; "
                 f"color: {tab_sel_text}; border: 1px solid {focus_border}; }} "
                 f"QTreeWidget {{ background-color: {card_bg}; color: {text_primary}; "
-                f"border: 1px solid {card_border}; border-radius: 8px; padding: 4px; font-size: {base_pt + 1}pt; }} "
-                f"QTreeWidget::item {{ padding: 4px 4px; }} "
+                f"border: 1px solid {card_border}; border-radius: 8px; padding: 4px; font-size: {max(8, base_pt - 1)}pt; }} "
+                f"QTreeWidget::item {{ padding: 2px 4px; }} "
                 f"QToolButton#PageIconBtn {{ background: transparent; border: none; border-radius: 5px; padding: 3px; }} "
                 f"QToolButton#PageIconBtn:hover:!disabled {{ background: {tab_hover_bg}; }} "
                 f"QFrame#PageIconSep {{ background: {card_border}; border: none; }} "
@@ -2628,7 +2629,11 @@ class MainWindow(QMainWindow):
 
     def _apply_splitter_sizes(self, factor: float) -> None:
         saved_nav_w = int(getattr(self._settings, "nav_panel_width", 0) or 0)
-        target_nav_w = saved_nav_w if 150 <= saved_nav_w <= 420 else round(200 * factor)
+        target_nav_w = (
+            saved_nav_w
+            if _NAV_PANEL_MIN_W <= saved_nav_w <= 420
+            else min(420, max(_NAV_PANEL_MIN_W, round(_NAV_PANEL_MIN_W * factor)))
+        )
         saved_w = int(getattr(self._settings, "side_panel_width", 0) or 0)
         target_w = saved_w if 320 <= saved_w <= 780 else min(560, round(410 * factor))
         target_cm_w = (
@@ -2647,7 +2652,7 @@ class MainWindow(QMainWindow):
         changed = False
         if self._nav_panel.isVisible():
             nw = self._nav_panel.width()
-            if 150 <= nw <= 420:
+            if _NAV_PANEL_MIN_W <= nw <= 420:
                 self._settings.nav_panel_width = nw
                 changed = True
         if self._side_panel.isVisible():
@@ -4801,6 +4806,7 @@ class MainWindow(QMainWindow):
             item.setData(0, Qt.ItemDataRole.UserRole, page_idx)
             item.setData(0, Qt.ItemDataRole.UserRole + 1, toc_idx)
             item.setData(0, Qt.ItemDataRole.UserRole + 2, dest_y)
+            item.setData(0, Qt.ItemDataRole.UserRole + 3, title)
             while stack and stack[-1][0] >= lvl:
                 stack.pop()
             if stack:
@@ -4811,14 +4817,56 @@ class MainWindow(QMainWindow):
         self._toc_tree.expandToDepth(1)
         self._update_controls()
 
+    def _resolve_toc_target_y_pt(self, page_idx: int, title: str, dest_y: float) -> float:
+        """Snap TOC jump y_pt cleanly to the heading text's top y0 so the title appears first."""
+        base_y = max(0.0, float(dest_y))
+        if self._doc is None or not (0 <= page_idx < len(self._doc)):
+            return base_y
+        clean_title = " ".join((title or "").split()).strip()
+        if not clean_title:
+            return base_y
+
+        candidates: list[str] = [clean_title]
+        no_num = re.sub(r"^(?:Section|Chapter|Part)?\s*\d+(?:\.\d+)*\.?\s*", "", clean_title, flags=re.IGNORECASE).strip()
+        if no_num and no_num not in candidates:
+            candidates.append(no_num)
+        words = (no_num or clean_title).split()
+        if len(words) > 5:
+            prefix = " ".join(words[:5])
+            if prefix not in candidates:
+                candidates.append(prefix)
+
+        page = self._doc[page_idx]
+        for query in candidates:
+            if len(query) < 3:
+                continue
+            try:
+                hits = page.search_for(query)
+            except Exception:
+                hits = []
+            if not hits:
+                continue
+            if base_y > 0.0:
+                nearby = [r for r in hits if abs(float(r.y0) - base_y) <= 120.0]
+                if nearby:
+                    best = min(nearby, key=lambda r: abs(float(r.y0) - base_y))
+                    return max(0.0, float(best.y0))
+            else:
+                return max(0.0, float(hits[0].y0))
+        return base_y
+
     def _on_toc_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         page_idx = item.data(0, Qt.ItemDataRole.UserRole)
         dest_y = item.data(0, Qt.ItemDataRole.UserRole + 2)
+        title = item.data(0, Qt.ItemDataRole.UserRole + 3)
         if isinstance(page_idx, int):
-            self._scroll_to_page(
+            raw_y = float(dest_y) if isinstance(dest_y, (int, float)) else 0.0
+            resolved_y = self._resolve_toc_target_y_pt(
                 page_idx,
-                y_pt=(float(dest_y) if isinstance(dest_y, (int, float)) else None),
+                str(title or ""),
+                raw_y,
             )
+            self._scroll_to_page(page_idx, y_pt=resolved_y)
 
     @staticmethod
     def _toc_entry_y_pt(entry: object) -> float:

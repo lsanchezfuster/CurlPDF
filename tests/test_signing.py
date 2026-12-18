@@ -709,7 +709,8 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
     assert win._act_add_bookmark.isEnabled()
     assert _SVG_TEMPLATES["ink"].count("<path") == 1
     assert "PageIconBtn" in app.styleSheet() and "StatusThemeBtn" in app.styleSheet()
-    assert f"font-size: {app.font().pointSize() + 1}pt;" in app.styleSheet()
+    toc_pt = max(8, app.font().pointSize() - 1)
+    assert f"QTreeWidget {{" in app.styleSheet() and f"font-size: {toc_pt}pt;" in app.styleSheet()
     assert "QTreeWidget::item" in app.styleSheet()
     pal = app.palette()
     assert pal.color(QPalette.ColorRole.Highlight).name().lower() == "#2563eb"
@@ -753,7 +754,7 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
     assert win._act_nav_panel.isEnabled()
     assert win._act_nav_panel.isChecked()
     assert win._nav_panel.isVisibleTo(win)
-    assert win._nav_panel.minimumWidth() == 150
+    assert win._nav_panel.minimumWidth() == 232
     assert win._nav_panel.maximumWidth() == 420
     assert win._side_panel.minimumWidth() == 320
     assert win._side_panel.maximumWidth() == 780
@@ -3139,6 +3140,51 @@ def test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir: Path, p12_path: Pa
     save_settings(st_in, config_path=cfg_file)
     st_out = load_settings(config_path=cfg_file)
     assert st_out.app_icon == "mascot"
+
+    # 6. Nav panel minimum width fits Pages & Contents at 100% UI, smaller TOC font & heading-top TOC jump
+    toc_pdf = tmp_dir / "toc_heading_align.pdf"
+    tdoc = pymupdf.open()
+    for p_idx in range(2):
+        tp = tdoc.new_page(width=595, height=842)
+        tp.insert_text(pymupdf.Point(72, 90), f"Document Page {p_idx + 1}", fontsize=14)
+        tp.insert_text(pymupdf.Point(72, 360), f"Section {p_idx + 1}.2 Exact Heading Title", fontsize=14)
+    # Deliberately set dest_y slightly below heading baseline (+26pt) and zero (page-level)
+    tdoc.set_toc([
+        [1, "Section 1.2 Exact Heading Title", 1, 386.0],
+        [1, "Section 2.2 Exact Heading Title", 2, 0.0],
+    ])
+    tdoc.save(str(toc_pdf))
+    tdoc.close()
+
+    wtoc = MainWindow(initial_pdf=str(toc_pdf))
+    wtoc._apply_ui_scale("compact")
+    wtoc.resize(1640, 860)
+    wtoc.show()
+    app.processEvents()
+    assert wtoc._nav_panel.minimumWidth() >= 232
+    assert wtoc._nav_tabs.tabBar().sizeHint().width() + 14 <= wtoc._nav_panel.minimumWidth()
+
+    # Exact top-of-viewport snap to heading y0 (ignoring the +26pt offset in dest_y)
+    heading_rect = wtoc._doc[0].search_for("Section 1.2 Exact Heading Title")[0]
+    wtoc._scroll.verticalScrollBar().setValue(0)
+    app.processEvents()
+    wtoc._on_toc_item_clicked(wtoc._toc_tree.topLevelItem(0), 0)
+    app.processEvents()
+    c_p0 = wtoc._page_canvases[0]
+    cont = wtoc._scroll.widget()
+    p0_y = c_p0.mapTo(cont, wtoc.pos().__class__(0, 0)).y() if cont is not None and cont.isAncestorOf(c_p0) else c_p0.y()
+    exp_y = min(wtoc._scroll.verticalScrollBar().maximum(), max(0, p0_y + round(float(heading_rect.y0) * wtoc._zoom) - 8))
+    assert abs(wtoc._scroll.verticalScrollBar().value() - exp_y) <= 6
+
+    # Page 2 TOC entry with dest_y=0.0 also snaps directly to heading y0
+    h2_rect = wtoc._doc[1].search_for("Section 2.2 Exact Heading Title")[0]
+    wtoc._on_toc_item_clicked(wtoc._toc_tree.topLevelItem(1), 0)
+    app.processEvents()
+    c_p1 = wtoc._page_canvases[1]
+    p1_y = c_p1.mapTo(cont, wtoc.pos().__class__(0, 0)).y() if cont is not None and cont.isAncestorOf(c_p1) else c_p1.y()
+    exp_y2 = min(wtoc._scroll.verticalScrollBar().maximum(), max(0, p1_y + round(float(h2_rect.y0) * wtoc._zoom) - 8))
+    assert abs(wtoc._scroll.verticalScrollBar().value() - exp_y2) <= 6
+    wtoc.close()
 
 
 def main() -> int:
