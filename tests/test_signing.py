@@ -598,29 +598,25 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
 
     win._set_canvas_mode("highlight")
     app.processEvents()
-    assert win._card_markup.isVisibleTo(win)
-    assert win._lbl_markup_title.text() == "Highlight"
-    assert win._swatch_hl_color.isVisibleTo(win)
-    assert not win._swatch_ul_color.isVisibleTo(win)
-    assert not win._swatch_so_color.isVisibleTo(win)
-    assert not win._card_text.isVisibleTo(win)
-    assert not win._card_marks.isVisibleTo(win)
+    assert not win._side_panel.isVisibleTo(win)
+    assert win._color_popover.isVisible()
+    assert win._popover_target_mode == "highlight"
+    assert len(win._color_popover._swatch_buttons) == 4
+    assert win._color_popover._opacity_wrap.isVisible()
 
     win._set_canvas_mode("underline")
     app.processEvents()
-    assert win._card_markup.isVisibleTo(win)
-    assert win._lbl_markup_title.text() == "Underline"
-    assert not win._swatch_hl_color.isVisibleTo(win)
-    assert win._swatch_ul_color.isVisibleTo(win)
-    assert not win._swatch_so_color.isVisibleTo(win)
+    assert not win._side_panel.isVisibleTo(win)
+    assert win._color_popover.isVisible()
+    assert win._popover_target_mode == "underline"
+    assert not win._color_popover._opacity_wrap.isVisible()
 
     win._set_canvas_mode("strikeout")
     app.processEvents()
-    assert win._card_markup.isVisibleTo(win)
-    assert win._lbl_markup_title.text() == "Strikeout"
-    assert not win._swatch_hl_color.isVisibleTo(win)
-    assert not win._swatch_ul_color.isVisibleTo(win)
-    assert win._swatch_so_color.isVisibleTo(win)
+    assert not win._side_panel.isVisibleTo(win)
+    assert win._color_popover.isVisible()
+    assert win._popover_target_mode == "strikeout"
+    assert not win._color_popover._opacity_wrap.isVisible()
 
     win._set_canvas_mode("shape")
     app.processEvents()
@@ -749,8 +745,9 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
     assert not win_empty._nav_panel.isVisibleTo(win_empty)
     win_empty.close()
 
-    # Test resizable left nav, right side panel & comments panel splitters + fluid resize + persistence
-    assert win._splitter.count() == 4
+    # Test resizable left nav, comments panel splitter & floating overlay right panel + persistence
+    assert win._splitter.count() == 3
+    assert win._side_panel.parent() is win._pdf_pane
     assert win._act_nav_panel.isEnabled()
     assert win._act_nav_panel.isChecked()
     assert win._nav_panel.isVisibleTo(win)
@@ -760,9 +757,12 @@ def test_gui_offscreen(tmp_dir: Path, p12_path: Path, pdf_path: Path) -> None:
     assert win._side_panel.maximumWidth() == 780
     assert win._comments_panel.minimumWidth() == 220
     assert win._splitter.indexOf(win._comments_panel) == 1
-    win._splitter.setSizes([270, 260, max(400, win.width() - 270 - 520), 520])
+    win._splitter.setSizes([270, 260, max(400, win.width() - 270 - 260)])
+    win._settings.side_panel_width = 520
+    win._reposition_side_panel_overlay()
     app.processEvents()
     win._on_splitter_moved(0, 1)
+    win._save_current_settings()
     saved_nav_w = win._nav_panel.width()
     saved_panel_w = win._side_panel.width()
     assert saved_nav_w >= 240
@@ -2835,10 +2835,10 @@ def test_new_features_and_windows_compat(
     # Highlight opacity slider visibility & live update on selected/new highlight
     wnav._set_canvas_mode("highlight")
     app.processEvents()
-    assert wnav._slider_hl_opacity.isVisibleTo(wnav)
+    assert wnav._color_popover._opacity_wrap.isVisible()
     wnav._set_canvas_mode("underline")
     app.processEvents()
-    assert not wnav._slider_hl_opacity.isVisibleTo(wnav)
+    assert not wnav._color_popover._opacity_wrap.isVisible()
     wnav._set_canvas_mode("highlight")
     wnav._slider_hl_opacity.setValue(60)
     app.processEvents()
@@ -3229,10 +3229,205 @@ def main() -> int:
         test_zoom_clamp_multiselect_supr_and_calligraphy(tmp_dir, p12_path)
         print("[PASS] Zoom clamp anchor, Shift multi-select marquee, Supr sig preview clear & calligraphy no-flourish")
 
+        test_ux_polish_and_rotated_roundtrip(tmp_dir, p12_path)
+        print("[PASS] Rotated save/sign zero transposition, multi-line markups, Shift+wheel, overlay panel, popover & thin icons")
+
         sample_out = Path(tempfile.gettempdir()) / "pdf_signer_test_output.pdf"
         sample_out.write_bytes(signed_twice.read_bytes())
 
     return 0
+
+
+def test_ux_polish_and_rotated_roundtrip(tmp_dir: Path, p12_path: Path) -> None:
+    """Verify rotated save/sign coords, single multi-line markups, Shift+wheel, overlay panel, toggle-off & thin icons."""
+    import re
+
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    from pdf_signer.form_tools import (
+        CommentAnnotation,
+        InkAnnotation,
+        MarkupAnnotation,
+        ShapeAnnotation,
+        TextOverlay,
+        apply_form_and_overlays_to_pdf,
+        list_page_comments,
+        list_page_inks,
+        list_page_markup_comments,
+        list_page_shapes,
+    )
+    from pdf_signer.icons import _SVG_TEMPLATES, chevron_icon_path
+    from pdf_signer.main_window import MainWindow
+    from pdf_signer.signer import sign_pdf
+    from pdf_signer.stamp import StampConfig
+
+    # 1. Verify icons use non-bold stroke weights and chevron icon caches cleanly
+    for name, tmpl in _SVG_TEMPLATES.items():
+        for sw in re.findall(r'stroke-width="([\d.]+)"', tmpl):
+            assert float(sw) <= 1.75, f"Icon {name} still has bold stroke-width={sw}"
+    chev = chevron_icon_path("#475569", 14)
+    assert Path(chev).is_file() and Path(chev).stat().st_size > 0
+
+    # 2. Verify zero transposition across 0/90/180/270 rotated pages + multi-line MarkupAnnotation round-trip
+    for rot in (0, 90, 180, 270):
+        src_pdf = tmp_dir / f"rot_src_{rot}.pdf"
+        out_pdf = tmp_dir / f"rot_out_{rot}.pdf"
+        sig_pdf = tmp_dir / f"rot_sig_{rot}.pdf"
+        with pymupdf.open() as doc:
+            pg = doc.new_page(width=500, height=700)
+            pg.set_rotation(rot)
+            pg.insert_text((60, 110), f"Header {rot}", fontsize=12)
+            doc.save(str(src_pdf))
+
+        ov = TextOverlay(
+            id="t1", page_index=0, x_pt=70.0, y_pt=140.0,
+            text="LineOne\nLineTwo", font_family="sans", font_size=12.0,
+        )
+        mk = MarkupAnnotation(
+            id="m1", page_index=0, kind="highlight",
+            x0_pt=60.0, y0_pt=200.0, x1_pt=260.0, y1_pt=236.0,
+            color_rgb=(1.0, 0.92, 0.25), opacity=0.40,
+            comment="Grouped note",
+            rects_pt=[(60.0, 200.0, 260.0, 214.0), (60.0, 222.0, 200.0, 236.0)],
+        )
+        sh = ShapeAnnotation(id="s1", page_index=0, kind="rect", x0_pt=60.0, y0_pt=260.0, x1_pt=180.0, y1_pt=300.0)
+        ik = InkAnnotation(id="i1", page_index=0, strokes=[[(60.0, 320.0), (140.0, 330.0), (200.0, 322.0)]])
+        cm = CommentAnnotation(id="c1", page_index=0, x_pt=300.0, y_pt=150.0, text=f"Note {rot}")
+
+        apply_form_and_overlays_to_pdf(
+            str(src_pdf), str(out_pdf),
+            form_values={}, overlays=[ov], markups=[mk], shapes=[sh], comments=[cm], inks=[ik],
+        )
+
+        with pymupdf.open(str(out_pdf)) as check:
+            pg = check[0]
+            words = pg.get_text("words")
+            w_l1 = [w for w in words if "LineOne" in w[4]]
+            w_l2 = [w for w in words if "LineTwo" in w[4]]
+            assert w_l1 and w_l2, f"Missing multiline text on rot={rot}"
+            assert abs(w_l1[0][0] - 70.0) < 4.0 and abs(w_l1[0][1] - 140.0) < 6.0, f"Text transposed on rot={rot}: {w_l1}"
+            assert w_l2[0][1] > w_l1[0][1] + 8.0, f"LineTwo did not stack below LineOne on rot={rot}"
+
+            lms = list_page_markup_comments(pg, 0)
+            assert len(lms) == 1, f"Expected 1 grouped markup on rot={rot}, got {len(lms)}"
+            assert len(lms[0].rects_pt) == 2, f"Expected 2 sub-rects on rot={rot}, got {len(lms[0].rects_pt)}"
+            assert abs(lms[0].x0_pt - 60.0) < 4.0 and abs(lms[0].y0_pt - 200.0) < 4.0, f"Markup drifted on rot={rot}: {lms[0]}"
+
+            lsh = list_page_shapes(pg, 0)
+            assert len(lsh) == 1 and abs(lsh[0].x0_pt - 60.0) < 4.0 and abs(lsh[0].y0_pt - 260.0) < 4.0
+
+            lik = list_page_inks(pg, 0)
+            assert len(lik) == 1 and abs(lik[0].strokes[0][0][0] - 60.0) < 8.0 and abs(lik[0].strokes[0][0][1] - 320.0) < 8.0
+
+            lcm = list_page_comments(pg, 0)
+            assert len(lcm) == 1 and abs(lcm[0].x_pt - 300.0) < 18.0 and abs(lcm[0].y_pt - 150.0) < 18.0
+
+        cfg = StampConfig(
+            signer_name="María García López",
+            date_str="2026-12-23 12:00 UTC",
+            reason="Verified",
+            location="Madrid",
+        )
+        sign_pdf(
+            str(out_pdf), str(sig_pdf), p12_path=str(p12_path), password="secret123",
+            page_index=0, vis_rect=(60.0, 40.0, 260.0, 110.0), stamp_config=cfg,
+        )
+        assert sig_pdf.is_file() and sig_pdf.stat().st_size > 1000
+
+    # 3. Verify Shift+Wheel horizontal scroll, toggle-off back to select, overlay panel & element popover
+    app = QApplication.instance() or QApplication([])
+    test_pdf = tmp_dir / "ux_test.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=600, height=800)
+        p.insert_text((72, 100), "First line of a multi line test paragraph.", fontsize=12)
+        p.insert_text((72, 122), "Second line of the same paragraph here.", fontsize=12)
+        doc.save(str(test_pdf))
+
+    win = MainWindow(initial_pdf=str(test_pdf))
+    win.resize(1100, 760)
+    win.show()
+    app.processEvents()
+
+    # Zoom way in so horizontal scrollbar is active
+    win._apply_zoom_to_all(3.0)
+    app.processEvents()
+    hbar = win._scroll.horizontalScrollBar()
+    vbar = win._scroll.verticalScrollBar()
+    hbar.setValue(0)
+    v0 = vbar.value()
+    ev = QWheelEvent(
+        QPointF(200, 200), QPointF(200, 200),
+        QPoint(0, 0), QPoint(0, -120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    win._scroll.wheelEvent(ev)
+    assert hbar.value() > 0, "Shift+Wheel should scroll horizontally"
+    assert vbar.value() == v0, "Shift+Wheel should not scroll vertically"
+
+    # Toggle-off back to default select
+    win._on_mode_button_clicked("text")
+    assert win._current_mode == "text"
+    win._on_mode_button_clicked("text")
+    assert win._current_mode == "select" and win._mode_buttons["select"].isChecked()
+
+    # Overlay right panel must NOT change document viewport width/left edge
+    pdf_w_before = win._pdf_pane.width()
+    scroll_left_before = win._scroll.geometry().left()
+    win._set_canvas_mode("text")
+    app.processEvents()
+    assert win._side_panel.isVisible()
+    assert win._side_panel.parent() is win._pdf_pane
+    assert win._pdf_pane.width() == pdf_w_before
+    assert win._scroll.geometry().left() == scroll_left_before
+
+    # Element click popover recolors entire multi-line markup as ONE object
+    mk_multi = MarkupAnnotation(
+        id="ml_pop", page_index=0, kind="highlight",
+        x0_pt=72.0, y0_pt=88.0, x1_pt=280.0, y1_pt=126.0,
+        color_rgb=(1.0, 0.92, 0.25), opacity=0.35,
+        rects_pt=[(72.0, 88.0, 280.0, 102.0), (72.0, 110.0, 260.0, 126.0)],
+    )
+    win._page_canvases[0].add_markup(mk_multi)
+    win._on_canvas_element_clicked(0, mk_multi, QPoint(400, 300))
+    assert win._color_popover.isVisible()
+    win._on_popover_color_selected((0.2, 0.85, 0.35))
+    assert mk_multi.color_rgb == (0.2, 0.85, 0.35)
+    assert len(mk_multi.all_rects()) == 2
+
+    # 4. Single-key tool shortcuts (H/C/T/V/Esc) & non-interference when typing in a QLineEdit
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    win._page_canvases[0].setFocus()
+    app.processEvents()
+    def send_key(key: Qt.Key) -> None:
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+    send_key(Qt.Key.Key_H)
+    assert win._current_mode == "highlight"
+    send_key(Qt.Key.Key_H)
+    assert win._current_mode == "select"
+    send_key(Qt.Key.Key_C)
+    assert win._current_mode == "comment"
+    send_key(Qt.Key.Key_T)
+    assert win._current_mode == "text"
+    send_key(Qt.Key.Key_Escape)
+    assert win._current_mode == "select"
+    send_key(Qt.Key.Key_D)
+    assert win._current_mode == "ink"
+    send_key(Qt.Key.Key_V)
+    assert win._current_mode == "select"
+
+    # When search QLineEdit has focus, bare 'H' must NOT switch tools
+    win._show_search_bar()
+    win._edit_search.setFocus()
+    app.processEvents()
+    send_key(Qt.Key.Key_H)
+    assert win._current_mode == "select"
+
+    win.close()
 
 
 if __name__ == "__main__":

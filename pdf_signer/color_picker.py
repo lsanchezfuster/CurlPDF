@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QPoint, QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QColorDialog,
     QFrame,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -449,3 +450,214 @@ class ColorSwatchBar(QWidget):
 
         if self._preview is not None:
             self._preview.set_color(rgb_tuple_to_qcolor(self._current_rgb))
+
+
+class FloatingColorPopover(QFrame):
+    """Compact floating color & quick-action popover anchored beside a tool or element."""
+
+    colorSelected = Signal(tuple)
+    opacityChanged = Signal(float)
+    commentRequested = Signal()
+    deleteRequested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setObjectName("FloatingColorPopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._dark_mode = False
+        self._current_rgb: tuple[float, float, float] = (1.0, 0.92, 0.25)
+        self._swatch_buttons: list[tuple[tuple[float, float, float], QPushButton]] = []
+        self._suppress_opacity = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(6)
+
+        self._lbl_title = QLabel("")
+        self._lbl_title.setVisible(False)
+        outer.addWidget(self._lbl_title)
+
+        self._swatch_row = QHBoxLayout()
+        self._swatch_row.setContentsMargins(0, 0, 0, 0)
+        self._swatch_row.setSpacing(6)
+        outer.addLayout(self._swatch_row)
+
+        self._opacity_wrap = QWidget()
+        op_lay = QHBoxLayout(self._opacity_wrap)
+        op_lay.setContentsMargins(0, 2, 0, 0)
+        op_lay.setSpacing(6)
+        self._lbl_op = QLabel("Opacity")
+        self._slider_op = QSlider(Qt.Orientation.Horizontal)
+        self._slider_op.setRange(15, 100)
+        self._slider_op.setValue(35)
+        self._slider_op.setFixedWidth(104)
+        self._lbl_op_val = QLabel("35%")
+        self._lbl_op_val.setFixedWidth(34)
+        self._lbl_op_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._slider_op.valueChanged.connect(self._on_opacity_slider)
+        op_lay.addWidget(self._lbl_op)
+        op_lay.addWidget(self._slider_op)
+        op_lay.addWidget(self._lbl_op_val)
+        self._opacity_wrap.setVisible(False)
+        outer.addWidget(self._opacity_wrap)
+
+        self._actions_wrap = QWidget()
+        act_lay = QHBoxLayout(self._actions_wrap)
+        act_lay.setContentsMargins(0, 2, 0, 0)
+        act_lay.setSpacing(6)
+        self._btn_comment = QPushButton("Comment")
+        self._btn_comment.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_comment.clicked.connect(self._on_comment_clicked)
+        self._btn_delete = QPushButton("Delete")
+        self._btn_delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_delete.clicked.connect(self._on_delete_clicked)
+        act_lay.addWidget(self._btn_comment)
+        act_lay.addWidget(self._btn_delete)
+        self._actions_wrap.setVisible(False)
+        outer.addWidget(self._actions_wrap)
+
+        self._btn_custom = QPushButton("+")
+        self._btn_custom.setFixedSize(26, 26)
+        self._btn_custom.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_custom.setToolTip("Choose custom color...")
+        self._btn_custom.clicked.connect(self._on_custom_color)
+
+    def _on_opacity_slider(self, val: int) -> None:
+        self._lbl_op_val.setText(f"{val}%")
+        if not self._suppress_opacity:
+            self.opacityChanged.emit(val / 100.0)
+
+    def _on_comment_clicked(self) -> None:
+        self.hide()
+        self.commentRequested.emit()
+
+    def _on_delete_clicked(self) -> None:
+        self.hide()
+        self.deleteRequested.emit()
+
+    def _on_custom_color(self) -> None:
+        initial = rgb_tuple_to_qcolor(self._current_rgb)
+        chosen = QColorDialog.getColor(initial, self, "Choose Color")
+        if chosen.isValid():
+            rgb = qcolor_to_rgb_tuple(chosen)
+            self._current_rgb = rgb
+            self._refresh_styles()
+            self.colorSelected.emit(rgb)
+
+    def _on_preset_clicked(self, rgb: tuple[float, float, float]) -> None:
+        self._current_rgb = rgb
+        self._refresh_styles()
+        self.colorSelected.emit(rgb)
+
+    def _clear_swatches(self) -> None:
+        for _rgb, btn in self._swatch_buttons:
+            self._swatch_row.removeWidget(btn)
+            btn.deleteLater()
+        self._swatch_buttons.clear()
+        self._swatch_row.removeWidget(self._btn_custom)
+
+    def _refresh_styles(self) -> None:
+        bg = "#1e1e22" if self._dark_mode else "#ffffff"
+        bd = "#3f3f46" if self._dark_mode else "#cbd5e1"
+        fg = "#e4e4e7" if self._dark_mode else "#1e293b"
+        muted = "#a1a1aa" if self._dark_mode else "#64748b"
+        btn_bg = "#27272a" if self._dark_mode else "#f8fafc"
+        btn_hover = "#3f3f46" if self._dark_mode else "#e2e8f0"
+        sel_ring = "#60a5fa" if self._dark_mode else "#2563eb"
+
+        self.setStyleSheet(
+            f"QFrame#FloatingColorPopover {{ background: {bg}; border: 1px solid {bd}; border-radius: 10px; }} "
+            f"QLabel {{ color: {muted}; font-size: 11px; background: transparent; }} "
+            f"QPushButton {{ background: {btn_bg}; color: {fg}; border: 1px solid {bd}; "
+            f"border-radius: 6px; padding: 3px 9px; font-size: 11px; }} "
+            f"QPushButton:hover {{ background: {btn_hover}; }}"
+        )
+
+        matched_preset = False
+        for rgb, btn in self._swatch_buttons:
+            hex_col = rgb_tuple_to_hex(rgb)
+            is_sel = _rgb_distance(rgb, self._current_rgb) <= 0.04
+            if is_sel:
+                matched_preset = True
+            border = f"2px solid {sel_ring}" if is_sel else f"1px solid {bd}"
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {hex_col}; border: {border}; border-radius: 13px; padding: 0px; }} "
+                f"QPushButton:hover {{ border: 2px solid {sel_ring}; }}"
+            )
+
+        if not matched_preset:
+            hex_c = rgb_tuple_to_hex(self._current_rgb)
+            tc = "#ffffff" if rgb_tuple_to_qcolor(self._current_rgb).lightness() < 140 else "#0f172a"
+            self._btn_custom.setStyleSheet(
+                f"QPushButton {{ background: {hex_c}; color: {tc}; border: 2px solid {sel_ring}; "
+                f"border-radius: 13px; font-weight: 600; font-size: 13px; padding: 0px; }}"
+            )
+        else:
+            self._btn_custom.setStyleSheet(
+                f"QPushButton {{ background: {btn_bg}; color: {fg}; border: 1px dashed {bd}; "
+                f"border-radius: 13px; font-weight: 600; font-size: 14px; padding: 0px; }} "
+                f"QPushButton:hover {{ background: {btn_hover}; border-color: {sel_ring}; }}"
+            )
+
+    def open_for(
+        self,
+        *,
+        presets: dict[str, tuple[str, tuple[float, float, float]]],
+        current_rgb: tuple[float, float, float],
+        global_pos: QPoint,
+        dark_mode: bool = False,
+        title: str = "",
+        show_opacity: bool = False,
+        opacity: float = 0.35,
+        show_comment: bool = False,
+        show_delete: bool = False,
+    ) -> None:
+        """Configure swatches/controls and display anchored cleanly near global_pos."""
+        self._dark_mode = bool(dark_mode)
+        self._current_rgb = tuple(float(v) for v in current_rgb)
+
+        if title:
+            self._lbl_title.setText(title)
+            self._lbl_title.setVisible(True)
+        else:
+            self._lbl_title.setVisible(False)
+
+        self._clear_swatches()
+        for key, (label, rgb) in list(presets.items())[:4]:
+            btn = QPushButton("")
+            btn.setFixedSize(26, 26)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(label)
+            btn.clicked.connect(lambda _chk=False, col=rgb: self._on_preset_clicked(col))
+            self._swatch_row.addWidget(btn)
+            self._swatch_buttons.append((rgb, btn))
+        self._swatch_row.addWidget(self._btn_custom)
+
+        self._opacity_wrap.setVisible(bool(show_opacity))
+        if show_opacity:
+            self._suppress_opacity = True
+            pct = max(15, min(100, round(float(opacity) * 100)))
+            self._slider_op.setValue(pct)
+            self._lbl_op_val.setText(f"{pct}%")
+            self._suppress_opacity = False
+
+        self._btn_comment.setVisible(bool(show_comment))
+        self._btn_delete.setVisible(bool(show_delete))
+        self._actions_wrap.setVisible(bool(show_comment or show_delete))
+
+        self._refresh_styles()
+        self.adjustSize()
+
+        x = global_pos.x()
+        y = global_pos.y()
+        screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
+        self.move(x, y)
+        self.show()
+        self.raise_()

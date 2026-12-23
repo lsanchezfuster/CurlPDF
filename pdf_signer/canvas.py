@@ -8,7 +8,7 @@ import uuid
 from typing import Optional, Sequence
 
 import pymupdf
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QContextMenuEvent,
@@ -204,6 +204,7 @@ class PdfPageCanvas(QWidget):
     imagesChanged = Signal()
     commentsChanged = Signal()
     selectionChanged = Signal(object)
+    elementClicked = Signal(object, QPoint)
     itemPropertiesRequested = Signal(object)
     formFieldChanged = Signal(int, object)
     formTabRequested = Signal(int, int)
@@ -290,6 +291,8 @@ class PdfPageCanvas(QWidget):
         self._drag_cur_pt: Optional[QPointF] = None
         self._orig_rect_pt: Optional[QRectF] = None
         self._orig_ov_pos: Optional[tuple[float, float]] = None
+        self._last_press_pt: Optional[QPointF] = None
+        self._last_press_obj: object = None
         self._orig_shape_pts: Optional[tuple[float, float, float, float]] = None
         self._orig_ink_strokes: Optional[list[list[tuple[float, float]]]] = None
         self._image_resize_handle: Optional[str] = None
@@ -1154,8 +1157,18 @@ class PdfPageCanvas(QWidget):
 
     def _hit_test_markup(self, pos_pt: QPointF) -> Optional[MarkupAnnotation]:
         for mk in reversed(self._markups):
-            if self._markup_rect_pt(mk).adjusted(-2, -2, 2, 2).contains(pos_pt):
-                return mk
+            for rx0, ry0, rx1, ry1 in mk.all_rects():
+                r_x0, r_x1 = min(rx0, rx1), max(rx0, rx1)
+                r_y0, r_y1 = min(ry0, ry1), max(ry0, ry1)
+                if mk.kind == "underline":
+                    rect = QRectF(r_x0, r_y1 - 5.0, max(1.0, r_x1 - r_x0), 9.0)
+                elif mk.kind == "strikeout":
+                    y_mid = (r_y0 + r_y1) * 0.5
+                    rect = QRectF(r_x0, y_mid - 5.0, max(1.0, r_x1 - r_x0), 10.0)
+                else:
+                    rect = QRectF(r_x0, r_y0, max(1.0, r_x1 - r_x0), max(6.0, r_y1 - r_y0))
+                if rect.adjusted(-2.0, -2.0, 2.0, 2.0).contains(pos_pt):
+                    return mk
         return None
 
     def _hit_test_shape(self, pos_pt: QPointF) -> Optional[ShapeAnnotation]:
@@ -1217,6 +1230,16 @@ class PdfPageCanvas(QWidget):
                 setattr(ed, "_done", True)
             ed.hide()
             ed.deleteLater()
+
+    def commit_active_editors(self) -> None:
+        """Commit any open inline text or form editor before saving or signing."""
+        ed = self._inline_editor
+        if ed is not None and hasattr(ed, "_commit"):
+            try:
+                ed._commit()
+            except Exception:
+                pass
+        self._close_inline_editor()
 
     def _open_text_editor(
         self,
@@ -2128,6 +2151,8 @@ class PdfPageCanvas(QWidget):
                 self._drag_mode = "move_overlay"
                 self._drag_start_pt = pos_pt
                 self._orig_ov_pos = (ov.x_pt, ov.y_pt)
+                self._last_press_pt = pos_pt
+                self._last_press_obj = ov
                 self.update()
                 return
 
@@ -2142,6 +2167,8 @@ class PdfPageCanvas(QWidget):
                     self._drag_mode = "move_comment"
                     self._drag_start_pt = pos_pt
                     self._orig_ov_pos = (cm.x_pt, cm.y_pt)
+                self._last_press_pt = pos_pt
+                self._last_press_obj = cm
                 self.update()
                 return
 
@@ -2155,6 +2182,8 @@ class PdfPageCanvas(QWidget):
                 self._drag_mode = "move_shape"
                 self._drag_start_pt = pos_pt
                 self._orig_shape_pts = (sh.x0_pt, sh.y0_pt, sh.x1_pt, sh.y1_pt)
+                self._last_press_pt = pos_pt
+                self._last_press_obj = sh
                 self.update()
                 return
 
@@ -2168,6 +2197,8 @@ class PdfPageCanvas(QWidget):
                 self._drag_mode = "move_ink"
                 self._drag_start_pt = pos_pt
                 self._orig_ink_strokes = [[(px, py) for px, py in st] for st in ik.strokes]
+                self._last_press_pt = pos_pt
+                self._last_press_obj = ik
                 self.update()
                 return
 
@@ -2217,6 +2248,7 @@ class PdfPageCanvas(QWidget):
                 self._text_selection_str = ""
                 self._set_single_selected_id(mk.id)
                 self.selectionChanged.emit(mk)
+                self.elementClicked.emit(mk, self.mapToGlobal(event.position().toPoint()))
                 self.update()
                 return
 
@@ -2747,6 +2779,7 @@ class PdfPageCanvas(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._drag_mode is None or event.button() != Qt.MouseButton.LeftButton:
             return
+        pos_pt = self._px_to_pt(event.position())
 
         if self._drag_mode == "marquee_select":
             start = self._marquee_start_pt or self._drag_start_pt
@@ -2844,10 +2877,18 @@ class PdfPageCanvas(QWidget):
             return
 
         if self._drag_mode == "move_shape":
+            press_obj, press_pt = self._last_press_obj, self._last_press_pt
+            self._last_press_obj, self._last_press_pt = None, None
             self._drag_mode = None
             self._drag_start_pt = None
             self._orig_shape_pts = None
             self.shapesChanged.emit()
+            if (
+                press_obj is not None
+                and press_pt is not None
+                and math.hypot(pos_pt.x() - press_pt.x(), pos_pt.y() - press_pt.y()) < 4.0
+            ):
+                self.elementClicked.emit(press_obj, self.mapToGlobal(event.position().toPoint()))
             self.update()
             return
 
@@ -2871,10 +2912,18 @@ class PdfPageCanvas(QWidget):
             return
 
         if self._drag_mode == "move_ink":
+            press_obj, press_pt = self._last_press_obj, self._last_press_pt
+            self._last_press_obj, self._last_press_pt = None, None
             self._drag_mode = None
             self._drag_start_pt = None
             self._orig_ink_strokes = None
             self.inksChanged.emit()
+            if (
+                press_obj is not None
+                and press_pt is not None
+                and math.hypot(pos_pt.x() - press_pt.x(), pos_pt.y() - press_pt.y()) < 4.0
+            ):
+                self.elementClicked.emit(press_obj, self.mapToGlobal(event.position().toPoint()))
             self.update()
             return
 
@@ -2939,10 +2988,18 @@ class PdfPageCanvas(QWidget):
             return
 
         if self._drag_mode == "move_comment":
+            press_obj, press_pt = self._last_press_obj, self._last_press_pt
+            self._last_press_obj, self._last_press_pt = None, None
             self._drag_mode = None
             self._drag_start_pt = None
             self._orig_ov_pos = None
             self.commentsChanged.emit()
+            if (
+                press_obj is not None
+                and press_pt is not None
+                and math.hypot(pos_pt.x() - press_pt.x(), pos_pt.y() - press_pt.y()) < 4.0
+            ):
+                self.elementClicked.emit(press_obj, self.mapToGlobal(event.position().toPoint()))
             self.update()
             return
 
@@ -2965,6 +3022,9 @@ class PdfPageCanvas(QWidget):
                     if mk_hit is not None:
                         self._selected_item_id = mk_hit.id
                         self.selectionChanged.emit(mk_hit)
+                        self.elementClicked.emit(
+                            mk_hit, self.mapToGlobal(event.position().toPoint())
+                        )
                     self.update()
                     return
 
@@ -2973,57 +3033,54 @@ class PdfPageCanvas(QWidget):
                     (start.x(), start.y()),
                     (end.x(), end.y()),
                 )
-                sel_lines = [ln.strip() for ln in sel_str.splitlines()]
+                valid_rects = [
+                    (float(lx0), float(ly0), float(lx1), float(ly1))
+                    for (lx0, ly0, lx1, ly1) in line_rects
+                    if (lx1 - lx0) >= 3.0
+                ]
+                # Filter out isolated narrow margin line-number tokens far left of the main body column
+                if len(valid_rects) >= 2:
+                    wide = [r for r in valid_rects if (r[2] - r[0]) > 30.0]
+                    if wide:
+                        body_left = min(r[0] for r in wide)
+                        filtered = [
+                            r
+                            for r in valid_rects
+                            if not ((r[2] - r[0]) <= 20.0 and r[2] < body_left - 8.0)
+                        ]
+                        if filtered:
+                            valid_rects = filtered
+
                 created: list[MarkupAnnotation] = []
-                if line_rects:
-                    for idx_r, (lx0, ly0, lx1, ly1) in enumerate(line_rects):
-                        if lx1 - lx0 < 3.0:
-                            continue
-                        line_quote = sel_lines[idx_r] if idx_r < len(sel_lines) else sel_str.strip()
-                        if kind == "highlight":
-                            created.append(
-                                MarkupAnnotation(
-                                    id=uuid.uuid4().hex[:10],
-                                    page_index=self._page_index,
-                                    kind="highlight",
-                                    x0_pt=lx0,
-                                    y0_pt=ly0,
-                                    x1_pt=lx1,
-                                    y1_pt=ly1,
-                                    color_rgb=self._highlight_color_rgb,
-                                    opacity=self._highlight_opacity,
-                                    quoted_text=line_quote,
-                                )
-                            )
-                        elif kind == "strikeout":
-                            created.append(
-                                MarkupAnnotation(
-                                    id=uuid.uuid4().hex[:10],
-                                    page_index=self._page_index,
-                                    kind="strikeout",
-                                    x0_pt=lx0,
-                                    y0_pt=ly0,
-                                    x1_pt=lx1,
-                                    y1_pt=ly1,
-                                    color_rgb=self._strikeout_color_rgb,
-                                    quoted_text=line_quote,
-                                )
-                            )
-                        else:
-                            y_line = max(ly0, ly1 - 1.0)
-                            created.append(
-                                MarkupAnnotation(
-                                    id=uuid.uuid4().hex[:10],
-                                    page_index=self._page_index,
-                                    kind="underline",
-                                    x0_pt=lx0,
-                                    y0_pt=ly0,
-                                    x1_pt=lx1,
-                                    y1_pt=y_line,
-                                    color_rgb=self._underline_color_rgb,
-                                    quoted_text=line_quote,
-                                )
-                            )
+                if valid_rects:
+                    if kind == "underline":
+                        norm_rects = [
+                            (lx0, ly0, lx1, max(ly0, ly1 - 1.0))
+                            for lx0, ly0, lx1, ly1 in valid_rects
+                        ]
+                        color_rgb = self._underline_color_rgb
+                    elif kind == "strikeout":
+                        norm_rects = valid_rects
+                        color_rgb = self._strikeout_color_rgb
+                    else:
+                        norm_rects = valid_rects
+                        color_rgb = self._highlight_color_rgb
+                    mk_single = MarkupAnnotation(
+                        id=uuid.uuid4().hex[:10],
+                        page_index=self._page_index,
+                        kind=kind,
+                        x0_pt=min(r[0] for r in norm_rects),
+                        y0_pt=min(r[1] for r in norm_rects),
+                        x1_pt=max(r[2] for r in norm_rects),
+                        y1_pt=max(r[3] for r in norm_rects),
+                        color_rgb=color_rgb,
+                        opacity=(
+                            self._highlight_opacity if kind == "highlight" else 1.0
+                        ),
+                        quoted_text=" ".join(ln.strip() for ln in sel_str.splitlines() if ln.strip()),
+                        rects_pt=norm_rects,
+                    )
+                    created.append(mk_single)
                 elif dx >= 6.0:
                     x0 = min(start.x(), end.x())
                     x1 = max(start.x(), end.x())
@@ -3084,10 +3141,18 @@ class PdfPageCanvas(QWidget):
             return
 
         if self._drag_mode == "move_overlay":
+            press_obj, press_pt = self._last_press_obj, self._last_press_pt
+            self._last_press_obj, self._last_press_pt = None, None
             self._drag_mode = None
             self._drag_start_pt = None
             self._orig_ov_pos = None
             self.overlaysChanged.emit()
+            if (
+                press_obj is not None
+                and press_pt is not None
+                and math.hypot(pos_pt.x() - press_pt.x(), pos_pt.y() - press_pt.y()) < 4.0
+            ):
+                self.elementClicked.emit(press_obj, self.mapToGlobal(event.position().toPoint()))
             self.update()
             return
 
@@ -3159,30 +3224,41 @@ class PdfPageCanvas(QWidget):
                     s_col,
                 )
 
-        # Draw highlight & underline markups
+        # Draw highlight, underline, and strikeout markups (multi-line grouped as one element)
         for mk in self._markups:
             r, g, b = mk.color_rgb
+            sub_rects = mk.all_rects()
             if mk.kind == "highlight":
-                rect_px = self._rect_pt_to_px(self._markup_rect_pt(mk))
-                self._paint_multiply_highlight(painter, rect_px, mk.color_rgb, mk.opacity)
+                for rx0, ry0, rx1, ry1 in sub_rects:
+                    rect_px = self._rect_pt_to_px(
+                        QRectF(
+                            min(rx0, rx1),
+                            min(ry0, ry1),
+                            max(1.0, abs(rx1 - rx0)),
+                            max(1.0, abs(ry1 - ry0)),
+                        )
+                    )
+                    self._paint_multiply_highlight(painter, rect_px, mk.color_rgb, mk.opacity)
             elif mk.kind == "underline":
                 col = QColor.fromRgbF(r, g, b)
                 pen = QPen(col, max(1.4, mk.line_width * self._zoom), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
-                y_px = mk.y1_pt * self._zoom
-                painter.drawLine(
-                    QPointF(min(mk.x0_pt, mk.x1_pt) * self._zoom, y_px),
-                    QPointF(max(mk.x0_pt, mk.x1_pt) * self._zoom, y_px),
-                )
+                for rx0, ry0, rx1, ry1 in sub_rects:
+                    y_px = max(ry0, ry1) * self._zoom
+                    painter.drawLine(
+                        QPointF(min(rx0, rx1) * self._zoom, y_px),
+                        QPointF(max(rx0, rx1) * self._zoom, y_px),
+                    )
             elif mk.kind == "strikeout":
                 col = QColor.fromRgbF(r, g, b)
                 pen = QPen(col, max(1.4, mk.line_width * self._zoom), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
-                y_mid_px = ((mk.y0_pt + mk.y1_pt) * 0.5) * self._zoom
-                painter.drawLine(
-                    QPointF(min(mk.x0_pt, mk.x1_pt) * self._zoom, y_mid_px),
-                    QPointF(max(mk.x0_pt, mk.x1_pt) * self._zoom, y_mid_px),
-                )
+                for rx0, ry0, rx1, ry1 in sub_rects:
+                    y_mid_px = ((ry0 + ry1) * 0.5) * self._zoom
+                    painter.drawLine(
+                        QPointF(min(rx0, rx1) * self._zoom, y_mid_px),
+                        QPointF(max(rx0, rx1) * self._zoom, y_mid_px),
+                    )
 
             if mk.comment.strip() or mk.replies:
                 mk_px = self._rect_pt_to_px(self._markup_rect_pt(mk))
@@ -3205,10 +3281,18 @@ class PdfPageCanvas(QWidget):
                     painter.drawEllipse(dot_rect)
 
             if mk.id == self._selected_item_id or mk.id in self._selected_item_ids:
-                box_px = self._rect_pt_to_px(self._markup_rect_pt(mk))
                 painter.setPen(QPen(QColor(16, 185, 129), 1.3, Qt.PenStyle.DashLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(box_px)
+                for rx0, ry0, rx1, ry1 in sub_rects:
+                    box_px = self._rect_pt_to_px(
+                        QRectF(
+                            min(rx0, rx1),
+                            min(ry0, ry1),
+                            max(2.0, abs(rx1 - rx0)),
+                            max(4.0, abs(ry1 - ry0)),
+                        )
+                    )
+                    painter.drawRect(box_px)
 
         # Live markup drag preview (snaps to PDF text lines when over text)
         if (

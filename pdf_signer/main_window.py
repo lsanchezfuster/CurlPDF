@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -74,6 +75,7 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QTabBar,
     QTabWidget,
+    QTextEdit,
     QToolBar,
     QToolButton,
     QToolTip,
@@ -96,7 +98,7 @@ from .cert_sources import (
     load_windows_store_cert_info,
 )
 from .cert_utils import CertificateInfo, load_certificate_info
-from .color_picker import ColorSwatchBar
+from .color_picker import ColorSwatchBar, FloatingColorPopover
 from .dialogs import (
     DocumentPropertiesDialog,
     IconPickerDialog,
@@ -133,7 +135,7 @@ from .form_tools import (
     set_widget_value,
 )
 from .inspector import SignatureInspection, inspect_pdf_signatures
-from .icons import make_svg_icon
+from .icons import chevron_icon_path, make_svg_icon
 from .print_dialog import (
     PrintDialog,
     PrintJobConfig,
@@ -182,6 +184,21 @@ DEFAULT_BASE_ZOOM: float = 1.4
 APP_DISPLAY_NAME: str = "CurlPDF"
 _NAV_PANEL_MIN_W: int = 232
 
+_TOOL_KEY_SHORTCUTS: dict[int, str] = {
+    int(Qt.Key.Key_V): "select",
+    int(Qt.Key.Key_T): "text",
+    int(Qt.Key.Key_K): "check",
+    int(Qt.Key.Key_X): "cross",
+    int(Qt.Key.Key_H): "highlight",
+    int(Qt.Key.Key_U): "underline",
+    int(Qt.Key.Key_S): "strikeout",
+    int(Qt.Key.Key_R): "shape",
+    int(Qt.Key.Key_D): "ink",
+    int(Qt.Key.Key_I): "image",
+    int(Qt.Key.Key_C): "comment",
+    int(Qt.Key.Key_G): "sign",
+}
+
 
 @dataclass
 class _DocTabState:
@@ -225,15 +242,27 @@ class _DocTabState:
 
 
 class PdfScrollArea(QScrollArea):
-    """Scroll area supporting smooth wheel scrolling and Ctrl+Wheel zoom."""
+    """Scroll area supporting smooth wheel scrolling, Shift+Wheel horizontal scroll, and Ctrl+Wheel zoom."""
 
     zoomRequested = Signal(float)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
             delta_y = event.angleDelta().y()
             if delta_y != 0:
                 self.zoomRequested.emit(0.15 if delta_y > 0 else -0.15)
+            event.accept()
+            return
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta != 0:
+                hbar = self.horizontalScrollBar()
+                step = max(20, int(round(hbar.singleStep() * 2.5)))
+                px_delta = int(round((delta / 120.0) * step))
+                if px_delta == 0:
+                    px_delta = 1 if delta > 0 else -1
+                hbar.setValue(hbar.value() - px_delta)
             event.accept()
             return
         super().wheelEvent(event)
@@ -848,22 +877,22 @@ class MainWindow(QMainWindow):
         )
 
         self._mode_btn_group = QButtonGroup(self)
-        self._mode_btn_group.setExclusive(True)
+        self._mode_btn_group.setExclusive(False)
         self._mode_buttons: dict[str, QToolButton] = {}
 
         for mode_key, label, tip in (
-            ("select", "Select", "Select/copy text, edit form fields, or move annotations"),
-            ("text", "Text", "Click anywhere on a gap to type free text"),
-            ("check", "Check", "Click anywhere to place a checkmark"),
-            ("cross", "Cross", "Click anywhere to place an X mark"),
-            ("highlight", "Highlight", "Select text (or drag) to highlight in color"),
-            ("underline", "Underline", "Select text (or drag) to underline in color"),
-            ("strikeout", "Strike", "Select text (or drag) to strike through in color"),
-            ("shape", "Shape", "Drag to draw rectangle, ellipse/circle (Shift), or arrow"),
-            ("ink", "Ink", "Draw freehand pen strokes directly on the page"),
-            ("image", "Image", "Insert a PNG/JPG image anywhere on the page"),
-            ("comment", "Comment", "Click anywhere to add a colored sticky-note comment"),
-            ("sign", "Sign", "Drag on any page (or click a Sign box) to place your signature"),
+            ("select", "Select", "Select/copy text, edit form fields, or move annotations (V / Esc)"),
+            ("text", "Text", "Click anywhere on a gap to type free text (T)"),
+            ("check", "Check", "Click anywhere to place a checkmark (K)"),
+            ("cross", "Cross", "Click anywhere to place an X mark (X)"),
+            ("highlight", "Highlight", "Select text (or drag) to highlight in color (H)"),
+            ("underline", "Underline", "Select text (or drag) to underline in color (U)"),
+            ("strikeout", "Strike", "Select text (or drag) to strike through in color (S)"),
+            ("shape", "Shape", "Drag to draw rectangle, ellipse/circle (Shift), or arrow (R)"),
+            ("ink", "Ink", "Draw freehand pen strokes directly on the page (D)"),
+            ("image", "Image", "Insert a PNG/JPG image anywhere on the page (I)"),
+            ("comment", "Comment", "Click anywhere to add a colored sticky-note comment (C)"),
+            ("sign", "Sign", "Drag on any page (or click a Sign box) to place your signature (G)"),
         ):
             btn = QToolButton()
             btn.setCheckable(True)
@@ -873,7 +902,7 @@ class MainWindow(QMainWindow):
             btn.setFixedSize(66, 46)
             btn.setToolTip(tip)
             btn.setText(label)
-            btn.clicked.connect(lambda _chk, m=mode_key: self._set_canvas_mode(m))
+            btn.clicked.connect(lambda _chk, m=mode_key: self._on_mode_button_clicked(m))
             self._mode_btn_group.addButton(btn)
             left_layout.addWidget(btn)
             self._mode_buttons[mode_key] = btn
@@ -925,6 +954,8 @@ class MainWindow(QMainWindow):
 
         # Collapsible Ctrl+F search bar above scrollable PDF area
         pdf_pane = QWidget()
+        self._pdf_pane = pdf_pane
+        self._pdf_pane.installEventFilter(self)
         pdf_pane_layout = QVBoxLayout(pdf_pane)
         pdf_pane_layout.setContentsMargins(0, 0, 0, 0)
         pdf_pane_layout.setSpacing(4)
@@ -1734,13 +1765,35 @@ class MainWindow(QMainWindow):
         cm_panel_lay.addWidget(self._comments_list, stretch=1)
 
         self._splitter.insertWidget(1, self._comments_panel)
-        self._splitter.addWidget(side)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 0)
         self._splitter.setStretchFactor(2, 1)
-        self._splitter.setStretchFactor(3, 0)
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         root_layout.addWidget(self._splitter, stretch=1)
+
+        # Float right side panel as an overlay over pdf_pane so opening it never shifts the PDF
+        self._side_panel.setParent(self._pdf_pane)
+        self._side_panel.setObjectName("OverlaySidePanel")
+        self._side_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._side_resize_handle = QFrame(self._side_panel)
+        self._side_resize_handle.setFixedWidth(6)
+        self._side_resize_handle.setCursor(Qt.CursorShape.SizeHorCursor)
+        self._side_resize_handle.setStyleSheet("background: transparent;")
+        self._side_resize_handle.installEventFilter(self)
+        self._side_resize_dragging = False
+        self._side_resize_start_x = 0
+        self._side_resize_start_w = 0
+        side_layout.setContentsMargins(6, 0, 0, 0)
+
+        # Compact floating color popover for color-only tools & clicked elements
+        self._color_popover = FloatingColorPopover(self)
+        self._popover_target_mode: Optional[str] = None
+        self._popover_target_page: int = -1
+        self._popover_target_obj: object = None
+        self._color_popover.colorSelected.connect(self._on_popover_color_selected)
+        self._color_popover.opacityChanged.connect(self._on_popover_opacity_changed)
+        self._color_popover.commentRequested.connect(self._on_popover_comment_requested)
+        self._color_popover.deleteRequested.connect(self._on_popover_delete_requested)
 
         self._sign_action_group.setVisible(False)
         self._side_panel.setVisible(False)
@@ -1943,6 +1996,25 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is getattr(self, "_thumb_list", None) and event.type() == QEvent.Type.Resize:
             self._center_thumb_list()
+        elif obj is getattr(self, "_pdf_pane", None) and event.type() == QEvent.Type.Resize:
+            self._reposition_side_panel_overlay()
+        elif obj is getattr(self, "_side_resize_handle", None):
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._side_resize_dragging = True
+                self._side_resize_start_x = int(event.globalPosition().x())
+                self._side_resize_start_w = self._side_panel.width()
+                return True
+            if etype == QEvent.Type.MouseMove and self._side_resize_dragging:
+                dx = self._side_resize_start_x - int(event.globalPosition().x())
+                new_w = max(320, min(780, self._side_resize_start_w + dx))
+                self._settings.side_panel_width = new_w
+                self._reposition_side_panel_overlay()
+                return True
+            if etype == QEvent.Type.MouseButtonRelease and self._side_resize_dragging:
+                self._side_resize_dragging = False
+                self._save_current_settings()
+                return True
         return super().eventFilter(obj, event)
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
@@ -1980,6 +2052,27 @@ class MainWindow(QMainWindow):
                 self._clear_all_signature_boxes()
                 event.accept()
                 return
+        if (
+            self._doc is not None
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+        ):
+            fw = QApplication.focusWidget()
+            is_text_input = isinstance(
+                fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)
+            ) or (isinstance(fw, QComboBox) and fw.isEditable())
+            if not is_text_input:
+                if event.key() == Qt.Key.Key_Escape:
+                    if hasattr(self, "_color_popover"):
+                        self._color_popover.hide()
+                    if self._current_mode != "select":
+                        self._set_canvas_mode("select")
+                    event.accept()
+                    return
+                mapped_mode = _TOOL_KEY_SHORTCUTS.get(int(event.key()))
+                if mapped_mode is not None:
+                    self._on_mode_button_clicked(mapped_mode)
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
@@ -2378,7 +2471,8 @@ class MainWindow(QMainWindow):
                 f"QPushButton#PagesFooterBtn {{ padding: {max(3, round(3 * factor))}px {max(4, round(5 * factor))}px; font-size: {max(9, base_pt - 1)}pt; }} "
                 f"QToolButton#StatusThemeBtn {{ background: transparent; border: none; border-radius: 5px; "
                 f"padding: 2px 8px; color: {text_primary}; font-size: {base_pt}pt; }} "
-                f"QToolButton#StatusThemeBtn:hover {{ background: {tab_hover_bg}; }}"
+                f"QToolButton#StatusThemeBtn:hover {{ background: {tab_hover_bg}; }} "
+                f"QWidget#OverlaySidePanel {{ background-color: {win_bg}; border-left: 1px solid {card_border}; }}"
             )
             if app.styleSheet() != app_css:
                 app.setStyleSheet(app_css)
@@ -2446,12 +2540,18 @@ class MainWindow(QMainWindow):
             tb_dis = "#94a3b8"
             tb_sep = "#cbd5e1"
 
+        chev_path = chevron_icon_path("#d4d4d8" if dark else "#475569", max(12, round(14 * factor)))
         self._toolbar.setStyleSheet(
             f"QToolBar {{ background: {tb_bg}; border-bottom: 1px solid {tb_border}; "
             f"spacing: {max(3, round(3 * factor))}px; padding: {round(3 * factor)}px; }} "
             f"QToolBar::separator {{ width: 1px; background: {tb_sep}; margin: 4px 4px; }} "
-            f"QToolButton {{ padding: {round(2.5 * factor)}px {round(3 * factor)}px; color: {tb_fg}; "
-            f"border-radius: 6px; font-size: {base_pt}pt; }} "
+            f"QToolButton {{ padding: {round(2.5 * factor)}px {round(4 * factor)}px; color: {tb_fg}; "
+            f"border: none; border-radius: 6px; font-size: {base_pt}pt; }} "
+            f"QToolButton[popupMode=\"1\"] {{ padding-right: {round(18 * factor)}px; }} "
+            f"QToolButton::menu-button {{ border: none; background: transparent; "
+            f"width: {round(16 * factor)}px; border-top-right-radius: 6px; border-bottom-right-radius: 6px; }} "
+            f"QToolButton::menu-button:hover {{ background: {tb_hover}; }} "
+            f"QToolButton::menu-arrow {{ image: url({chev_path}); width: {round(11 * factor)}px; height: {round(11 * factor)}px; }} "
             f"QToolButton#qt_toolbar_ext_button {{ padding: 0px 2px; min-width: 22px; "
             f"background: {tb_hover}; border-radius: 4px; }} "
             f"QLabel {{ color: {tb_fg}; font-size: {base_pt}pt; }} "
@@ -2627,6 +2727,25 @@ class MainWindow(QMainWindow):
         self._refresh_signature_inspector()
         self._save_current_settings()
 
+    def _reposition_side_panel_overlay(self) -> None:
+        if not hasattr(self, "_pdf_pane") or not hasattr(self, "_side_panel"):
+            return
+        scale_key = str(self._combo_ui_scale.currentData() or "compact")
+        factor = UI_SCALES[scale_key][1]
+        saved_w = int(getattr(self._settings, "side_panel_width", 0) or 0)
+        target_w = saved_w if 320 <= saved_w <= 780 else min(520, round(380 * factor))
+        pw = self._pdf_pane.width()
+        ph = self._pdf_pane.height()
+        if pw <= 0 or ph <= 0:
+            return
+        w = min(target_w, max(280, pw - 24))
+        self._side_panel.setGeometry(max(0, pw - w), 0, w, ph)
+        if hasattr(self, "_side_resize_handle"):
+            self._side_resize_handle.setGeometry(0, 0, 6, ph)
+            self._side_resize_handle.raise_()
+        if self._side_panel.isVisible():
+            self._side_panel.raise_()
+
     def _apply_splitter_sizes(self, factor: float) -> None:
         saved_nav_w = int(getattr(self._settings, "nav_panel_width", 0) or 0)
         target_nav_w = (
@@ -2634,19 +2753,17 @@ class MainWindow(QMainWindow):
             if _NAV_PANEL_MIN_W <= saved_nav_w <= 420
             else min(420, max(_NAV_PANEL_MIN_W, round(_NAV_PANEL_MIN_W * factor)))
         )
-        saved_w = int(getattr(self._settings, "side_panel_width", 0) or 0)
-        target_w = saved_w if 320 <= saved_w <= 780 else min(560, round(410 * factor))
         target_cm_w = (
             self._comments_panel_w
             if 220 <= self._comments_panel_w <= 460
             else round(265 * factor)
         )
         nav_used = target_nav_w if self._nav_panel.isVisibleTo(self) else 0
-        side_used = target_w if self._side_panel.isVisibleTo(self) else 0
         cm_used = target_cm_w if self._comments_panel.isVisibleTo(self) else 0
-        mid_w = max(280, self.width() - side_used - nav_used - cm_used)
-        self._splitter.setSizes([target_nav_w, target_cm_w, mid_w, target_w])
+        mid_w = max(280, self.width() - nav_used - cm_used)
+        self._splitter.setSizes([target_nav_w, target_cm_w, mid_w])
         self._center_thumb_list()
+        self._reposition_side_panel_overlay()
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         changed = False
@@ -2655,11 +2772,6 @@ class MainWindow(QMainWindow):
             if _NAV_PANEL_MIN_W <= nw <= 420:
                 self._settings.nav_panel_width = nw
                 changed = True
-        if self._side_panel.isVisible():
-            w = self._side_panel.width()
-            if 320 <= w <= 780:
-                self._settings.side_panel_width = w
-                changed = True
         if self._comments_panel.isVisible():
             cw = self._comments_panel.width()
             if 220 <= cw <= 460:
@@ -2667,6 +2779,7 @@ class MainWindow(QMainWindow):
         if changed:
             self._save_current_settings()
         self._center_thumb_list()
+        self._reposition_side_panel_overlay()
 
     def _on_toggle_nav_panel(self, checked: bool) -> None:
         if not self._act_reader.isChecked():
@@ -2804,8 +2917,7 @@ class MainWindow(QMainWindow):
         show_panel = self._side_panel_open and not self._act_reader.isChecked()
         self._side_panel.setVisible(show_panel)
         if show_panel:
-            scale_key = str(self._combo_ui_scale.currentData() or "compact")
-            self._apply_splitter_sizes(UI_SCALES[scale_key][1])
+            self._reposition_side_panel_overlay()
 
     def _on_side_tab_changed(self, idx: int) -> None:
         if hasattr(self, "_sign_action_group"):
@@ -2986,14 +3098,182 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Redid edit.")
 
     # ------------------------------------------------------------ Modes & Annotations
+    def _on_mode_button_clicked(self, mode: str) -> None:
+        if mode != "select" and mode == self._current_mode:
+            self._set_canvas_mode("select")
+        else:
+            self._set_canvas_mode(mode)
+
+    def _color_presets_for(self, kind: str) -> dict[str, tuple[str, tuple[float, float, float]]]:
+        if kind == "highlight":
+            return HIGHLIGHT_COLORS
+        if kind == "underline":
+            return UNDERLINE_COLORS
+        if kind == "strikeout":
+            return STRIKEOUT_COLORS
+        if kind == "shape":
+            return SHAPE_COLORS
+        if kind == "ink":
+            return INK_COLORS
+        if kind == "comment":
+            return COMMENT_COLORS
+        return TEXT_COLORS
+
+    def _show_tool_color_popover(self, mode: str) -> None:
+        if not hasattr(self, "_color_popover") or not self.isVisible():
+            return
+        btn = self._mode_buttons.get(mode)
+        if btn is None:
+            return
+        self._popover_target_mode = mode
+        self._popover_target_page = -1
+        self._popover_target_obj = None
+        if mode == "highlight":
+            cur_rgb = self._swatch_hl_color.current_rgb()
+            op = self._slider_hl_opacity.value() / 100.0
+        elif mode == "underline":
+            cur_rgb = self._swatch_ul_color.current_rgb()
+            op = 1.0
+        else:
+            cur_rgb = self._swatch_so_color.current_rgb()
+            op = 1.0
+        gpos = btn.mapToGlobal(QPoint(btn.width() + 6, 0))
+        self._color_popover.open_for(
+            presets=self._color_presets_for(mode),
+            current_rgb=cur_rgb,
+            global_pos=gpos,
+            dark_mode=self._dark_mode,
+            title=mode.capitalize(),
+            show_opacity=(mode == "highlight"),
+            opacity=op,
+        )
+
+    def _on_canvas_element_clicked(
+        self, page_idx: int, obj: object, global_pos: QPoint
+    ) -> None:
+        if obj is None or not hasattr(self, "_color_popover"):
+            return
+        if isinstance(obj, MarkupAnnotation):
+            presets = self._color_presets_for(obj.kind)
+            cur_rgb = obj.color_rgb
+            show_op = obj.kind == "highlight"
+            op = obj.opacity
+            show_comment = True
+            title = obj.kind.capitalize()
+        elif isinstance(obj, TextOverlay):
+            presets = TEXT_COLORS
+            cur_rgb = obj.color_rgb
+            show_op = False
+            op = 1.0
+            show_comment = False
+            title = "Text" if obj.kind == "text" else ("Check" if obj.kind == "check" else "Cross")
+        elif isinstance(obj, ShapeAnnotation):
+            presets = SHAPE_COLORS
+            cur_rgb = obj.color_rgb
+            show_op = False
+            op = 1.0
+            show_comment = False
+            title = obj.kind.capitalize()
+        elif isinstance(obj, InkAnnotation):
+            presets = INK_COLORS
+            cur_rgb = obj.color_rgb
+            show_op = True
+            op = obj.opacity
+            show_comment = False
+            title = "Ink"
+        elif isinstance(obj, CommentAnnotation):
+            presets = COMMENT_COLORS
+            cur_rgb = obj.color_rgb
+            show_op = False
+            op = 1.0
+            show_comment = False
+            title = "Comment"
+        else:
+            return
+        readonly = self._is_item_readonly(obj)
+        self._popover_target_mode = None
+        self._popover_target_page = page_idx
+        self._popover_target_obj = obj
+        self._color_popover.open_for(
+            presets=presets,
+            current_rgb=cur_rgb,
+            global_pos=global_pos + QPoint(14, 14),
+            dark_mode=self._dark_mode,
+            title=title,
+            show_opacity=show_op,
+            opacity=op,
+            show_comment=show_comment and not readonly,
+            show_delete=not readonly,
+        )
+
+    def _on_popover_color_selected(self, rgb: tuple) -> None:
+        rgb_t = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+        if self._popover_target_mode is not None:
+            m = self._popover_target_mode
+            if m == "highlight":
+                self._swatch_hl_color.set_rgb(rgb_t)
+            elif m == "underline":
+                self._swatch_ul_color.set_rgb(rgb_t)
+            elif m == "strikeout":
+                self._swatch_so_color.set_rgb(rgb_t)
+            self._on_markup_style_changed()
+            return
+        obj = self._popover_target_obj
+        p_idx = self._popover_target_page
+        if obj is None or not (0 <= p_idx < len(self._page_canvases)):
+            return
+        if self._is_item_readonly(obj):
+            return
+        if hasattr(obj, "color_rgb"):
+            obj.color_rgb = rgb_t  # type: ignore[attr-defined]
+            if isinstance(obj, MarkupAnnotation):
+                if obj.kind == "highlight":
+                    self._swatch_hl_color.set_rgb(rgb_t)
+                elif obj.kind == "underline":
+                    self._swatch_ul_color.set_rgb(rgb_t)
+                elif obj.kind == "strikeout":
+                    self._swatch_so_color.set_rgb(rgb_t)
+            self._page_canvases[p_idx].update()
+            self._on_page_items_changed(p_idx)
+
+    def _on_popover_opacity_changed(self, op: float) -> None:
+        if self._popover_target_mode == "highlight":
+            self._slider_hl_opacity.setValue(max(15, min(85, round(op * 100))))
+            return
+        obj = self._popover_target_obj
+        p_idx = self._popover_target_page
+        if obj is None or not (0 <= p_idx < len(self._page_canvases)):
+            return
+        if isinstance(obj, (MarkupAnnotation, InkAnnotation)):
+            obj.opacity = max(0.1, min(1.0, float(op)))
+            self._page_canvases[p_idx].update()
+            self._on_page_items_changed(p_idx)
+
+    def _on_popover_comment_requested(self) -> None:
+        obj = self._popover_target_obj
+        p_idx = self._popover_target_page
+        if isinstance(obj, MarkupAnnotation) and 0 <= p_idx < len(self._page_canvases):
+            self._page_canvases[p_idx]._prompt_edit_markup_comment(obj)
+
+    def _on_popover_delete_requested(self) -> None:
+        obj = self._popover_target_obj
+        p_idx = self._popover_target_page
+        if obj is None or not (0 <= p_idx < len(self._page_canvases)):
+            return
+        self._page_canvases[p_idx].delete_selected_item()
+
     def _set_canvas_mode(self, mode: str) -> None:
         self._current_mode = mode
-        if mode in self._mode_buttons:
-            self._mode_buttons[mode].setChecked(True)
+        for k, btn in self._mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(k == mode)
+            btn.blockSignals(False)
         for c in self._page_canvases:
             c.set_mode(mode)
         self._update_contextual_fill_cards(mode)
         if mode == "sign":
+            if hasattr(self, "_color_popover"):
+                self._color_popover.hide()
             self._tabs.setTabVisible(self._fill_tab_idx, False)
             self._tabs.setTabVisible(self._sign_tab_idx, True)
             self._tabs.setTabVisible(self._inspector_tab_idx, True)
@@ -3001,18 +3281,22 @@ class MainWindow(QMainWindow):
             self._tabs.setCurrentIndex(self._sign_tab_idx)
             self._sign_action_group.setVisible(True)
             self._set_side_panel_open(True)
+        elif mode in ("highlight", "underline", "strikeout"):
+            # Color-only tools use a compact dropdown popover beside the toolbar button
+            self._sign_action_group.setVisible(False)
+            self._set_side_panel_open(False)
+            self._show_tool_color_popover(mode)
         elif mode in (
             "text",
             "check",
             "cross",
-            "highlight",
-            "underline",
-            "strikeout",
             "shape",
             "ink",
             "image",
             "comment",
         ):
+            if hasattr(self, "_color_popover"):
+                self._color_popover.hide()
             self._tabs.setTabVisible(self._fill_tab_idx, True)
             self._tabs.setTabVisible(self._sign_tab_idx, False)
             self._tabs.setTabVisible(self._inspector_tab_idx, False)
@@ -3021,6 +3305,8 @@ class MainWindow(QMainWindow):
             self._sign_action_group.setVisible(False)
             self._set_side_panel_open(True)
         else:
+            if hasattr(self, "_color_popover"):
+                self._color_popover.hide()
             self._sign_action_group.setVisible(False)
             self._set_side_panel_open(False)
 
@@ -3130,6 +3416,9 @@ class MainWindow(QMainWindow):
                 round(float(min(m.y0_pt, m.y1_pt)), 1),
                 round(float(max(m.x0_pt, m.x1_pt)), 1),
                 round(float(max(m.y0_pt, m.y1_pt)), 1),
+                tuple(
+                    tuple(round(float(v), 1) for v in r) for r in m.all_rects()
+                ),
                 m.comment.strip(),
                 tuple(round(float(v), 3) for v in m.color_rgb),
                 round(float(m.opacity), 2),
@@ -3589,6 +3878,8 @@ class MainWindow(QMainWindow):
     def _save_to_path(self, target_path: str) -> bool:
         if self._doc is None or self._pdf_path is None:
             return False
+        for c in self._page_canvases:
+            c.commit_active_editors()
         prev_scroll = self._scroll.verticalScrollBar().value()
         prev_page = self._page_index
         prev_comments_open = self._comments_panel_open
@@ -4181,6 +4472,9 @@ class MainWindow(QMainWindow):
             c.commentsChanged.connect(lambda p=idx: self._on_page_items_changed(p))
             c.selectionChanged.connect(
                 lambda obj, p=idx: self._on_overlay_selection_changed(p, obj)
+            )
+            c.elementClicked.connect(
+                lambda obj, gpos, p=idx: self._on_canvas_element_clicked(p, obj, gpos)
             )
             c.itemPropertiesRequested.connect(
                 lambda obj, p=idx: self._on_item_properties_requested(p, obj)
@@ -6696,6 +6990,8 @@ class MainWindow(QMainWindow):
     def _on_sign_pdf(self) -> None:
         if self._doc is None or self._pdf_path is None or self._cert_info is None:
             return
+        for c in self._page_canvases:
+            c.commit_active_editors()
         vis_rect = self._active_sig_rect()
         if vis_rect is None or self._sig_page_index is None:
             return

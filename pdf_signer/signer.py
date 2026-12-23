@@ -134,11 +134,25 @@ def sign_pdf(
         if page_index < 0 or page_index >= len(doc):
             raise ValueError(f"Page index {page_index} out of range (0..{len(doc) - 1}).")
         page = doc[page_index]
+        page_rot = int(page.rotation) % 360
         pdf_box = visual_rect_to_pdf_box(page, vis_rect)
 
     vis_w = abs(vis_rect[2] - vis_rect[0])
     vis_h = abs(vis_rect[3] - vis_rect[1])
     stamp_bytes = generate_stamp_pdf(vis_w, vis_h, stamp_config)
+    if page_rot != 0:
+        box_w = max(1.0, pdf_box[2] - pdf_box[0])
+        box_h = max(1.0, pdf_box[3] - pdf_box[1])
+        with pymupdf.open(stream=stamp_bytes, filetype="pdf") as stamp_doc:
+            with pymupdf.open() as rot_doc:
+                out_page = rot_doc.new_page(width=box_w, height=box_h)
+                out_page.show_pdf_page(
+                    out_page.rect,
+                    stamp_doc,
+                    0,
+                    rotate=page_rot,
+                )
+                stamp_bytes = rot_doc.tobytes(deflate=True)
 
     clean_tsa = tsa_url.strip()
     timestamper = timestamps.HTTPTimeStamper(clean_tsa) if clean_tsa else None

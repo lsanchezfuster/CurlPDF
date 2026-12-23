@@ -131,6 +131,22 @@ class MarkupAnnotation:
     created_at: str = ""
     resolved: bool = False
     replies: list[CommentReply] = field(default_factory=list)
+    rects_pt: list[tuple[float, float, float, float]] = field(default_factory=list)
+
+    def all_rects(self) -> list[tuple[float, float, float, float]]:
+        """Return every line rect belonging to this markup as one logical element."""
+        if self.rects_pt:
+            return list(self.rects_pt)
+        return [(self.x0_pt, self.y0_pt, self.x1_pt, self.y1_pt)]
+
+    def sync_bounds_from_rects(self) -> None:
+        """Update outer union bounding box (x0_pt..y1_pt) from rects_pt."""
+        if not self.rects_pt:
+            return
+        self.x0_pt = min(min(r[0], r[2]) for r in self.rects_pt)
+        self.y0_pt = min(min(r[1], r[3]) for r in self.rects_pt)
+        self.x1_pt = max(max(r[0], r[2]) for r in self.rects_pt)
+        self.y1_pt = max(max(r[1], r[3]) for r in self.rects_pt)
 
 
 @dataclass
@@ -401,7 +417,6 @@ def list_page_comments(
     """List existing PDF sticky-note (Text) annotations and their threaded replies."""
     items: list[CommentAnnotation] = []
     doc = page.parent
-    rot_m = page.rotation_matrix
     reply_xrefs, replies_by_root = _collect_page_replies(page, page_index)
     for annot in page.annots() or ():
         if annot.type[0] != pymupdf.PDF_ANNOT_TEXT:
@@ -414,7 +429,7 @@ def list_page_comments(
         replies = list(replies_by_root.get(xref, ()))
         if not text and not replies:
             continue
-        rect = annot.rect * rot_m
+        rect = annot.rect
         color_rgb = _extract_annot_rgb(annot)
         author = str(info.get("title") or "").strip()
         created_at = str(info.get("creationDate") or info.get("modDate") or "").strip()
@@ -443,7 +458,6 @@ def list_page_markup_comments(
     """List PDF Highlight/Underline/StrikeOut annotations (commented, plus re-editable StrikeOut)."""
     items: list[MarkupAnnotation] = []
     doc = page.parent
-    rot_m = page.rotation_matrix
     _reply_xrefs, replies_by_root = _collect_page_replies(page, page_index)
     for annot in page.annots() or ():
         atype = int(annot.type[0])
@@ -474,19 +488,36 @@ def list_page_markup_comments(
             default_col = STRIKEOUT_COLORS["red"][1]
 
         verts = getattr(annot, "vertices", None) or ()
+        sub_rects: list[tuple[float, float, float, float]] = []
         if len(verts) >= 4:
-            rot_pts = [pymupdf.Point(v) * rot_m for v in verts]
+            for qi in range(0, len(verts) - 3, 4):
+                qpts = [pymupdf.Point(v) for v in verts[qi : qi + 4]]
+                sub_rects.append(
+                    (
+                        float(min(p.x for p in qpts)),
+                        float(min(p.y for p in qpts)),
+                        float(max(p.x for p in qpts)),
+                        float(max(p.y for p in qpts)),
+                    )
+                )
             rect = pymupdf.Rect(
-                min(p.x for p in rot_pts),
-                min(p.y for p in rot_pts),
-                max(p.x for p in rot_pts),
-                max(p.y for p in rot_pts),
+                min(r[0] for r in sub_rects),
+                min(r[1] for r in sub_rects),
+                max(r[2] for r in sub_rects),
+                max(r[3] for r in sub_rects),
             )
         else:
-            rect = annot.rect * rot_m
+            rect = annot.rect
+            sub_rects.append(
+                (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            )
         color_rgb = _extract_annot_rgb(annot, default=default_col)
         try:
-            quoted = " ".join(page.get_text("text", clip=rect).split()).strip()
+            quoted_parts = [
+                " ".join(page.get_text("text", clip=pymupdf.Rect(*sr)).split()).strip()
+                for sr in sub_rects
+            ]
+            quoted = " ".join(qp for qp in quoted_parts if qp).strip()
         except Exception:
             quoted = ""
         raw_op = getattr(annot, "opacity", None)
@@ -515,6 +546,7 @@ def list_page_markup_comments(
                 created_at=created_at,
                 resolved=_annot_is_resolved(doc, xref),
                 replies=replies,
+                rects_pt=sub_rects,
             )
         )
     return items
@@ -526,7 +558,6 @@ def list_page_shapes(
 ) -> list[ShapeAnnotation]:
     """List re-editable PDF Square, Circle, and Arrow Line annotations on a page."""
     items: list[ShapeAnnotation] = []
-    rot_m = page.rotation_matrix
     for annot in page.annots() or ():
         atype = int(annot.type[0])
         if atype not in (
@@ -546,15 +577,15 @@ def list_page_shapes(
         if atype == pymupdf.PDF_ANNOT_LINE:
             verts = getattr(annot, "vertices", None) or ()
             if len(verts) >= 2:
-                p0 = pymupdf.Point(verts[0]) * rot_m
-                p1 = pymupdf.Point(verts[1]) * rot_m
+                p0 = pymupdf.Point(verts[0])
+                p1 = pymupdf.Point(verts[1])
                 x0, y0, x1, y1 = float(p0.x), float(p0.y), float(p1.x), float(p1.y)
             else:
-                r = annot.rect * rot_m
+                r = annot.rect
                 x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
             kind = "arrow"
         else:
-            r = annot.rect * rot_m
+            r = annot.rect
             x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
             kind = "rect" if atype == pymupdf.PDF_ANNOT_SQUARE else "ellipse"
         items.append(
@@ -580,7 +611,6 @@ def list_page_inks(
 ) -> list[InkAnnotation]:
     """List PDF Ink (freehand drawing) annotations on a page."""
     items: list[InkAnnotation] = []
-    rot_m = page.rotation_matrix
     for annot in page.annots() or ():
         if int(annot.type[0]) != pymupdf.PDF_ANNOT_INK:
             continue
@@ -590,7 +620,7 @@ def list_page_inks(
         for stroke in raw_verts:
             pts: list[tuple[float, float]] = []
             for pt in stroke:
-                rp = pymupdf.Point(pt) * rot_m
+                rp = pymupdf.Point(pt)
                 pts.append((float(rp.x), float(rp.y)))
             if len(pts) >= 2:
                 strokes.append(pts)
@@ -897,8 +927,19 @@ def _apply_edits_to_open_doc(
     replace_shape_xrefs: Sequence[tuple[int, int]],
     replace_ink_xrefs: Sequence[tuple[int, int]],
     toc_entries: Sequence[Sequence[object]] | None = None,
+    wrap_contents: bool = True,
 ) -> None:
     """Mutate an opened PyMuPDF Document in-place with all pending edits."""
+    wrapped_pages: set[int] = set()
+
+    def _ensure_wrapped(p_idx: int, page: pymupdf.Page) -> None:
+        if wrap_contents and p_idx not in wrapped_pages:
+            wrapped_pages.add(p_idx)
+            try:
+                page.wrap_contents()
+            except Exception:
+                pass
+
     # 0. Apply user-requested page rotations first so visual coordinates align
     if page_rotations:
         for p_idx, deg in page_rotations.items():
@@ -938,30 +979,36 @@ def _apply_edits_to_open_doc(
         if not (0 <= p_idx < len(doc)):
             continue
         page = doc[p_idx]
-        derot = page.derotation_matrix
         for m in m_items:
-            x0 = min(m.x0_pt, m.x1_pt)
-            x1 = max(m.x0_pt, m.x1_pt)
-            y0 = min(m.y0_pt, m.y1_pt)
-            y1 = max(m.y0_pt, m.y1_pt)
+            sub_rects = m.all_rects()
             note = m.comment.strip()
             if m.kind == "strikeout" or note or m.replies:
-                ax0, ax1 = x0, max(x0 + 4.0, x1)
-                ay0 = (
-                    y0
-                    if (m.kind == "highlight" or (y1 - y0) >= 4.0)
-                    else max(0.0, y1 - 11.0)
-                )
-                ay1 = max(ay0 + 4.0, y1)
-                annot_quad = pymupdf.Rect(ax0, ay0, ax1, ay1).quad * derot
+                quads = []
+                anchor_pt = None
+                for rx0, ry0, rx1, ry1 in sub_rects:
+                    ax0 = min(rx0, rx1)
+                    ax1 = max(ax0 + 4.0, max(rx0, rx1))
+                    y0 = min(ry0, ry1)
+                    y1 = max(ry0, ry1)
+                    ay0 = (
+                        y0
+                        if (m.kind == "highlight" or (y1 - y0) >= 4.0)
+                        else max(0.0, y1 - 11.0)
+                    )
+                    ay1 = max(ay0 + 4.0, y1)
+                    quads.append(pymupdf.Rect(ax0, ay0, ax1, ay1).quad)
+                    if anchor_pt is None:
+                        anchor_pt = pymupdf.Point(ax1, ay0)
+                if not quads:
+                    continue
                 if m.kind == "highlight":
-                    annot = page.add_highlight_annot(annot_quad)
+                    annot = page.add_highlight_annot(quads)
                     subj = None
                 elif m.kind == "strikeout":
-                    annot = page.add_strikeout_annot(annot_quad)
+                    annot = page.add_strikeout_annot(quads)
                     subj = "PDFSigner:strikeout"
                 else:
-                    annot = page.add_underline_annot(annot_quad)
+                    annot = page.add_underline_annot(quads)
                     subj = None
                 annot.set_colors(stroke=m.color_rgb)
                 if m.kind == "highlight":
@@ -975,13 +1022,22 @@ def _apply_edits_to_open_doc(
                     subject=subj,
                     resolved=m.resolved,
                     replies=m.replies,
-                    reply_anchor_page_pt=pymupdf.Point(ax1, ay0) * derot,
+                    reply_anchor_page_pt=anchor_pt or pymupdf.Point(0, 0),
                     color_rgb=m.color_rgb,
                 )
             else:
+                _ensure_wrapped(p_idx, page)
                 shape = page.new_shape()
                 if m.kind == "highlight":
-                    shape.draw_rect(pymupdf.Rect(x0, y0, x1, y1) * derot)
+                    for rx0, ry0, rx1, ry1 in sub_rects:
+                        shape.draw_rect(
+                            pymupdf.Rect(
+                                min(rx0, rx1),
+                                min(ry0, ry1),
+                                max(rx0, rx1),
+                                max(ry0, ry1),
+                            )
+                        )
                     shape.finish(
                         color=None,
                         fill=m.color_rgb,
@@ -989,11 +1045,12 @@ def _apply_edits_to_open_doc(
                     )
                     shape.commit(overlay=False)
                 elif m.kind == "underline":
-                    y_line = m.y1_pt
-                    shape.draw_line(
-                        pymupdf.Point(x0, y_line) * derot,
-                        pymupdf.Point(x1, y_line) * derot,
-                    )
+                    for rx0, ry0, rx1, ry1 in sub_rects:
+                        y_line = max(ry0, ry1)
+                        shape.draw_line(
+                            pymupdf.Point(min(rx0, rx1), y_line),
+                            pymupdf.Point(max(rx0, rx1), y_line),
+                        )
                     shape.finish(
                         color=m.color_rgb,
                         width=m.line_width,
@@ -1010,7 +1067,7 @@ def _apply_edits_to_open_doc(
         if not (0 <= p_idx < len(doc)):
             continue
         page = doc[p_idx]
-        derot = page.derotation_matrix
+        _ensure_wrapped(p_idx, page)
 
         font_alias_map: dict[str, tuple[str, str | None]] = {}
         for ov in items:
@@ -1038,20 +1095,25 @@ def _apply_edits_to_open_doc(
                 }
                 if fontfile is not None:
                     kwargs["fontfile"] = fontfile
-                page.insert_text(
-                    pymupdf.Point(ov.x_pt, baseline_y),
-                    ov.text,
-                    **kwargs,  # type: ignore[arg-type]
-                )
+                lines = ov.text.splitlines() or [ov.text]
+                line_step = ov.font_size * 1.25
+                for l_idx, line_str in enumerate(lines):
+                    if not line_str:
+                        continue
+                    page.insert_text(
+                        pymupdf.Point(ov.x_pt, baseline_y + l_idx * line_step),
+                        line_str,
+                        **kwargs,  # type: ignore[arg-type]
+                    )
             elif ov.kind == "check":
                 s = max(8.0, float(ov.font_size))
                 x, y = ov.x_pt, ov.y_pt
                 shape = page.new_shape()
                 shape.draw_polyline(
                     [
-                        pymupdf.Point(x + s * 0.14, y + s * 0.54) * derot,
-                        pymupdf.Point(x + s * 0.42, y + s * 0.82) * derot,
-                        pymupdf.Point(x + s * 0.88, y + s * 0.18) * derot,
+                        pymupdf.Point(x + s * 0.14, y + s * 0.54),
+                        pymupdf.Point(x + s * 0.42, y + s * 0.82),
+                        pymupdf.Point(x + s * 0.88, y + s * 0.18),
                     ]
                 )
                 shape.finish(
@@ -1066,12 +1128,12 @@ def _apply_edits_to_open_doc(
                 x, y = ov.x_pt, ov.y_pt
                 shape = page.new_shape()
                 shape.draw_line(
-                    pymupdf.Point(x + s * 0.18, y + s * 0.18) * derot,
-                    pymupdf.Point(x + s * 0.82, y + s * 0.82) * derot,
+                    pymupdf.Point(x + s * 0.18, y + s * 0.18),
+                    pymupdf.Point(x + s * 0.82, y + s * 0.82),
                 )
                 shape.draw_line(
-                    pymupdf.Point(x + s * 0.82, y + s * 0.18) * derot,
-                    pymupdf.Point(x + s * 0.18, y + s * 0.82) * derot,
+                    pymupdf.Point(x + s * 0.82, y + s * 0.18),
+                    pymupdf.Point(x + s * 0.18, y + s * 0.82),
                 )
                 shape.finish(
                     color=ov.color_rgb,
@@ -1099,7 +1161,6 @@ def _apply_edits_to_open_doc(
         if not (0 <= p_idx < len(doc)):
             continue
         page = doc[p_idx]
-        derot = page.derotation_matrix
         for sh in s_items:
             lw = max(0.8, float(sh.line_width))
             if sh.kind == "rect":
@@ -1108,7 +1169,7 @@ def _apply_edits_to_open_doc(
                     min(sh.y0_pt, sh.y1_pt),
                     max(sh.x0_pt, sh.x1_pt),
                     max(sh.y0_pt, sh.y1_pt),
-                ) * derot
+                )
                 annot = page.add_rect_annot(rect)
             elif sh.kind == "ellipse":
                 rect = pymupdf.Rect(
@@ -1116,11 +1177,11 @@ def _apply_edits_to_open_doc(
                     min(sh.y0_pt, sh.y1_pt),
                     max(sh.x0_pt, sh.x1_pt),
                     max(sh.y0_pt, sh.y1_pt),
-                ) * derot
+                )
                 annot = page.add_circle_annot(rect)
             elif sh.kind == "arrow":
-                p0 = pymupdf.Point(sh.x0_pt, sh.y0_pt) * derot
-                p1 = pymupdf.Point(sh.x1_pt, sh.y1_pt) * derot
+                p0 = pymupdf.Point(sh.x0_pt, sh.y0_pt)
+                p1 = pymupdf.Point(sh.x1_pt, sh.y1_pt)
                 annot = page.add_line_annot(p0, p1)
                 annot.set_line_ends(
                     pymupdf.PDF_ANNOT_LE_NONE,
@@ -1139,13 +1200,9 @@ def _apply_edits_to_open_doc(
         if not (0 <= ink.page_index < len(doc)) or not ink.strokes:
             continue
         page = doc[ink.page_index]
-        derot = page.derotation_matrix
         pdf_strokes: list[list[tuple[float, float]]] = []
         for st in ink.strokes:
-            pts = []
-            for px, py in st:
-                dp = pymupdf.Point(px, py) * derot
-                pts.append((float(dp.x), float(dp.y)))
+            pts = [(float(px), float(py)) for px, py in st]
             if len(pts) >= 2:
                 pdf_strokes.append(pts)
         if not pdf_strokes:
@@ -1167,12 +1224,13 @@ def _apply_edits_to_open_doc(
         if not raw_img:
             continue
         page = doc[im.page_index]
+        _ensure_wrapped(im.page_index, page)
         rect = pymupdf.Rect(
             min(im.x0_pt, im.x1_pt),
             min(im.y0_pt, im.y1_pt),
             max(im.x0_pt, im.x1_pt),
             max(im.y0_pt, im.y1_pt),
-        ) * page.derotation_matrix
+        )
         if rect.width >= 2.0 and rect.height >= 2.0:
             page.insert_image(rect, stream=raw_img, keep_proportion=False)
 
@@ -1182,7 +1240,7 @@ def _apply_edits_to_open_doc(
         if not (0 <= c.page_index < len(doc)):
             continue
         page = doc[c.page_index]
-        anchor_pt = pymupdf.Point(c.x_pt, c.y_pt) * page.derotation_matrix
+        anchor_pt = pymupdf.Point(c.x_pt, c.y_pt)
         annot = page.add_text_annot(
             anchor_pt,
             c.text,
@@ -1265,6 +1323,7 @@ def apply_form_and_overlays_to_pdf(
                     replace_markup_xrefs=replace_markup_xrefs,
                     replace_shape_xrefs=replace_shape_xrefs,
                     replace_ink_xrefs=replace_ink_xrefs,
+                    wrap_contents=False,
                 )
                 doc.saveIncr()
             out_path.write_bytes(work_path.read_bytes())
