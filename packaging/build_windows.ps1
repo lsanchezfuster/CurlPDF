@@ -1,21 +1,21 @@
-# Build a standalone Windows application bundle (dist\PDFSigner\PDFSigner.exe)
+# Build a standalone Windows application bundle (dist\CurlPDF\CurlPDF.exe)
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $VenvPy = Join-Path $RootDir ".venv-win\Scripts\python.exe"
 $PyInstaller = Join-Path $RootDir ".venv-win\Scripts\pyinstaller.exe"
 
-if (Get-Process -Name "PDFSigner" -ErrorAction SilentlyContinue) {
-    throw "PDFSigner.exe is currently running. Please close it before rebuilding dist\PDFSigner."
+if (Get-Process -Name "CurlPDF" -ErrorAction SilentlyContinue) {
+    throw "CurlPDF.exe is currently running. Please close it before rebuilding dist\CurlPDF."
 }
 
 if (-not (Test-Path $VenvPy)) {
     Write-Host "Creating Windows virtual environment in .venv-win..."
     python -m venv (Join-Path $RootDir ".venv-win")
-    & (Join-Path $RootDir ".venv-win\Scripts\pip.exe") install -r (Join-Path $RootDir "requirements.txt") pyinstaller
+    & (Join-Path $RootDir ".venv-win\Scripts\pip.exe") install -r (Join-Path $RootDir "requirements.txt") pyinstaller pillow
 }
 
-# Generate multi-resolution assets/pdf-signer.ico from assets/pdf-signer.svg
+# Generate multi-resolution assets/pdf-signer.ico from assets/curlpdf.svg (fallback assets/pdf-signer.svg)
 $IconGen = @"
 import os
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
@@ -27,7 +27,9 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication
 
 app = QApplication([])
-svg_path = Path(r'$RootDir') / 'assets' / 'pdf-signer.svg'
+svg_path = Path(r'$RootDir') / 'assets' / 'curlpdf.svg'
+if not svg_path.is_file():
+    svg_path = Path(r'$RootDir') / 'assets' / 'pdf-signer.svg'
 ico_path = Path(r'$RootDir') / 'assets' / 'pdf-signer.ico'
 renderer = QSvgRenderer(str(svg_path))
 sizes = [16, 24, 32, 48, 64, 128, 256]
@@ -57,4 +59,4 @@ try {
     Pop-Location
 }
 
-Write-Host "Built Windows app bundle: $RootDir\dist\PDFSigner\PDFSigner.exe"
+Write-Host "Built Windows app bundle: $RootDir\dist\CurlPDF\CurlPDF.exe"

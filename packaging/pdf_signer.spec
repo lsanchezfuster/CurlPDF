@@ -6,7 +6,11 @@ from pathlib import Path
 ROOT_DIR = Path(SPECPATH).resolve().parent
 
 datas = [
+    (str(ROOT_DIR / "assets" / "curlpdf.png"), "assets"),
+    (str(ROOT_DIR / "assets" / "curlpdf.svg"), "assets"),
     (str(ROOT_DIR / "assets" / "pdf-signer.svg"), "assets"),
+    (str(ROOT_DIR / "assets" / "icons"), "assets/icons"),
+    (str(ROOT_DIR / "pdf_signer" / "fonts_data"), "pdf_signer/fonts_data"),
 ]
 ico_path = ROOT_DIR / "assets" / "pdf-signer.ico"
 if ico_path.is_file():
@@ -73,7 +77,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="PDFSigner",
+    name="CurlPDF",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -89,5 +93,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="PDFSigner",
+    name="CurlPDF",
 )

@@ -1,21 +1,21 @@
-; Inno Setup script for PDF Signer (Windows Installer)
+; Inno Setup script for CurlPDF (Windows Installer)
 ; Compile with Inno Setup (ISCC.exe) after running packaging\build_windows.ps1
 
 #define MyAppName "CurlPDF"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "PDF Signer Contributors"
-#define MyAppExeName "PDFSigner.exe"
+#define MyAppPublisher "CurlPDF Contributors"
+#define MyAppExeName "CurlPDF.exe"
 
 [Setup]
 AppId={{8E92D6D1-2F6C-4C3B-9C4D-1A4E8F5B2C11}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\PDFSigner
+DefaultDirName={autopf}\CurlPDF
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=PDFSigner_Setup_{#MyAppVersion}
+OutputBaseFilename=CurlPDF_Setup_{#MyAppVersion}
 SetupIconFile=..\assets\pdf-signer.ico
 Compression=lzma2
 SolidCompression=yes
@@ -29,10 +29,10 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "associatepdf"; Description: "Register PDF Signer in 'Open With' for .pdf files"; GroupDescription: "File Associations:"
+Name: "associatepdf"; Description: "Register CurlPDF in 'Open With' for .pdf files"; GroupDescription: "File Associations:"
 
 [Files]
-Source: "..\dist\PDFSigner\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\CurlPDF\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
