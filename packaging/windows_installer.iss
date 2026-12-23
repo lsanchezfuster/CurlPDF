@@ -2,7 +2,7 @@
 ; Compile with Inno Setup (ISCC.exe) after running packaging\build_windows.ps1
 
 #define MyAppName "CurlPDF"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "CurlPDF Contributors"
 #define MyAppExeName "CurlPDF.exe"
 

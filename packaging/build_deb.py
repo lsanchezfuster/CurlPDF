@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 PKG_NAME = "curlpdf"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ARCH = "all"
 
 

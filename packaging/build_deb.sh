@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="curlpdf"
-VERSION="0.1.0"
+VERSION="0.1.1"
 ARCH="all"
 DIST_DIR="$ROOT_DIR/dist"
 OUT_DEB="$DIST_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb">Download Linux (.deb)</a></strong>
+  <strong><a href="https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.1_all.deb">Download Linux (.deb)</a></strong>
   &nbsp;·&nbsp;
   <strong><a href="https://github.com/lsanchezfuster/CurlPDF/releases/latest">Download Windows Installer (.exe)</a></strong>
   &nbsp;·&nbsp;
@@ -36,15 +36,15 @@
 
 ### Linux (Debian / Ubuntu / Linux Mint)
 
-The prebuilt `.deb` installer is included in this repository at [`dist/curlpdf_0.1.0_all.deb`](dist/curlpdf_0.1.0_all.deb) and attached to every GitHub Release.
+The prebuilt `.deb` installer is included in this repository at [`dist/curlpdf_0.1.1_all.deb`](dist/curlpdf_0.1.1_all.deb) and attached to every GitHub Release.
 
-- **Direct download:** [Download `curlpdf_0.1.0_all.deb`](https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb)
+- **Direct download:** [Download `curlpdf_0.1.1_all.deb`](https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.1_all.deb)
 
 Or download and install from the terminal:
 
 ```bash
-wget https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.0_all.deb
-sudo apt install ./curlpdf_0.1.0_all.deb
+wget https://github.com/lsanchezfuster/CurlPDF/raw/main/dist/curlpdf_0.1.1_all.deb
+sudo apt install ./curlpdf_0.1.1_all.deb
 ```
 
 Launch **CurlPDF** from your Applications menu or run `curlpdf`. Uninstall with `sudo apt remove curlpdf`.
@@ -53,7 +53,7 @@ Launch **CurlPDF** from your Applications menu or run `curlpdf`. Uninstall with 
 
 ### Windows (Installer `.exe`)
 
-Download **`CurlPDF_Setup_0.1.0.exe`** from the [**Latest GitHub Release**](https://github.com/lsanchezfuster/CurlPDF/releases/latest) (built automatically by GitHub Actions on every version tag, e.g. `v0.1.0`), run the installer, and launch **CurlPDF** from the Start menu or Desktop shortcut.
+Download **`CurlPDF_Setup_0.1.1.exe`** from the [**Latest GitHub Release**](https://github.com/lsanchezfuster/CurlPDF/releases/latest) (built automatically by GitHub Actions on every version tag, e.g. `v0.1.1`), run the installer, and launch **CurlPDF** from the Start menu or Desktop shortcut.
 
 ---
 
@@ -109,7 +109,7 @@ py -m venv .venv-win
 
 ## Packaging
 
-Build the Debian `.deb` package (`dist/curlpdf_0.1.0_all.deb`):
+Build the Debian `.deb` package (`dist/curlpdf_0.1.1_all.deb`):
 
 ```bash
 ./packaging/build_deb.sh
